@@ -2,6 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
+const mockConfigState = vi.hoisted(() => ({
+  isConfigured: true,
+}));
+
 const mockSupabaseAuth = vi.hoisted(() => ({
   signInWithPassword: vi.fn(),
   signUp: vi.fn(),
@@ -10,8 +14,16 @@ const mockSupabaseAuth = vi.hoisted(() => ({
   onAuthStateChange: vi.fn(),
 }));
 
+vi.mock('../config/supabaseConfig', () => ({
+  get isSupabaseConfigured() {
+    return mockConfigState.isConfigured;
+  },
+}));
+
 vi.mock('../lib/supabase', () => ({
-  isSupabaseConfigured: true,
+  get isSupabaseConfigured() {
+    return mockConfigState.isConfigured;
+  },
   supabase: {
     auth: mockSupabaseAuth,
   },
@@ -29,6 +41,7 @@ import {
   EMAIL_NOT_CONFIRMED_MESSAGE,
   CHECK_EMAIL_MESSAGE,
   ALREADY_REGISTERED_MESSAGE,
+  SUPABASE_NOT_CONFIGURED_MESSAGE,
 } from '../services/authPlaceholder';
 import LoginPage from '../components/auth/LoginPage';
 import App from '../App';
@@ -36,6 +49,7 @@ import App from '../App';
 describe('Supabase Auth Service (Mocked Client)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockConfigState.isConfigured = true;
     mockSupabaseAuth.getSession.mockResolvedValue({ data: { session: null }, error: null });
     mockSupabaseAuth.onAuthStateChange.mockReturnValue({
       data: { subscription: { unsubscribe: vi.fn() } },
@@ -100,6 +114,37 @@ describe('Supabase Auth Service (Mocked Client)', () => {
       status: 'email_not_confirmed',
       message: EMAIL_NOT_CONFIRMED_MESSAGE,
     });
+
+    // Other real Supabase errors must surface verbatim (never masked behind not-configured)
+    mockSupabaseAuth.signInWithPassword.mockResolvedValueOnce({
+      data: { user: null, session: null },
+      error: { message: 'Email rate limit exceeded' },
+    });
+    const rateLimitRes = await signIn('user@example.com', 'secret123');
+    expect(rateLimitRes).toEqual({
+      ok: false,
+      status: 'auth_error',
+      message: 'Email rate limit exceeded',
+    });
+  });
+
+  it('returns SUPABASE_NOT_CONFIGURED_MESSAGE only when isSupabaseConfigured is false, while Guest keeps working', async () => {
+    mockConfigState.isConfigured = false;
+    const inRes = await signIn('user@example.com', 'secret123');
+    const upRes = await signUp('user@example.com', 'secret123', 'planner');
+    expect(inRes).toEqual({
+      ok: false,
+      status: 'not_configured',
+      message: SUPABASE_NOT_CONFIGURED_MESSAGE,
+    });
+    expect(upRes).toEqual({
+      ok: false,
+      status: 'not_configured',
+      message: SUPABASE_NOT_CONFIGURED_MESSAGE,
+    });
+    expect(mockSupabaseAuth.signInWithPassword).not.toHaveBeenCalled();
+    expect(mockSupabaseAuth.signUp).not.toHaveBeenCalled();
+    expect(continueAsGuest()).toEqual({ ok: true, mode: 'guest' });
   });
 
   it('signUp enforces password minimum length and passes emailRedirectTo and username metadata', async () => {
@@ -140,6 +185,27 @@ describe('Supabase Auth Service (Mocked Client)', () => {
         user: { id: 'u2', email: 'new@example.com', identities: [{ id: 'id_1' }] },
         session: null,
       });
+
+      // Empty username omits options.data while keeping emailRedirectTo
+      const fakeSession = { access_token: 'tok_auto', user: { id: 'u3' } };
+      mockSupabaseAuth.signUp.mockResolvedValueOnce({
+        data: { user: fakeSession.user, session: fakeSession },
+        error: null,
+      });
+      const resNoUser = await signUp('anon@example.com', 'secret123', '   ');
+      expect(mockSupabaseAuth.signUp).toHaveBeenLastCalledWith({
+        email: 'anon@example.com',
+        password: 'secret123',
+        options: {
+          emailRedirectTo: 'http://localhost:5173',
+        },
+      });
+      expect(resNoUser).toEqual({
+        ok: true,
+        status: 'signed_in',
+        user: fakeSession.user,
+        session: fakeSession,
+      });
     } finally {
       globalThis.window = originalWindow;
     }
@@ -155,6 +221,11 @@ describe('Supabase Auth Service (Mocked Client)', () => {
     });
 
     const res = await signUp('existing@example.com', 'secret123', '');
+    expect(mockSupabaseAuth.signUp).toHaveBeenCalledWith({
+      email: 'existing@example.com',
+      password: 'secret123',
+      options: {},
+    });
     expect(res).toEqual({
       ok: false,
       status: 'already_registered',

@@ -1,3 +1,4 @@
+import { isSupabaseConfigured } from '../config/supabaseConfig';
 import { supabase } from '../lib/supabase';
 
 export const EMPTY_CREDENTIALS_MESSAGE =
@@ -76,7 +77,7 @@ export async function signIn(email, password) {
     };
   }
 
-  if (!supabase) {
+  if (!isSupabaseConfigured || !supabase) {
     return {
       ok: false,
       status: 'not_configured',
@@ -132,7 +133,7 @@ export async function signUp(email, password, username = '') {
     };
   }
 
-  if (!supabase) {
+  if (!isSupabaseConfigured || !supabase) {
     return {
       ok: false,
       status: 'not_configured',
@@ -146,13 +147,18 @@ export async function signUp(email, password, username = '') {
         ? window.location.origin
         : undefined;
 
+    const signUpOptions = {};
+    if (emailRedirectTo) {
+      signUpOptions.emailRedirectTo = emailRedirectTo;
+    }
+    if (cleanUsername) {
+      signUpOptions.data = { username: cleanUsername };
+    }
+
     const { data, error } = await supabase.auth.signUp({
       email: cleanEmail,
       password: pass,
-      options: {
-        emailRedirectTo,
-        data: cleanUsername ? { username: cleanUsername } : {},
-      },
+      options: signUpOptions,
     });
 
     if (error) {

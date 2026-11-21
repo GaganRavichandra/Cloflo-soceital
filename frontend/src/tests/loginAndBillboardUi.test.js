@@ -2,6 +2,13 @@ import { describe, it, expect, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
+vi.mock('../config/supabaseConfig', () => ({
+  isSupabaseConfigured: false,
+  SUPABASE_URL: '',
+  SUPABASE_ANON_KEY: '',
+  missingSupabaseEnvVars: ['VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY (or VITE_SUPABASE_PUBLISHABLE_KEY)'],
+}));
+
 vi.mock('../lib/supabase', () => ({
   isSupabaseConfigured: false,
   supabase: null,
