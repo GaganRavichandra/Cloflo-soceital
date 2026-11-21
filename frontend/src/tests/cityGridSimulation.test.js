@@ -79,7 +79,8 @@ describe('SIMULATE Mode: Localized 24-Hour 16x16 (1 km x 1 km) Block Simulation'
 
     // Strictly clipped within block boundary
     const waterFC = pooledCellsToGeoJSON(h6);
-    expect(waterFC.features.length).toBe(h6.stats.wetCount);
+    // Water surface is a smooth bilinear resample (6x6 sub-cells per cell) strictly clipped to the block
+    expect(waterFC.features.length).toBeGreaterThanOrEqual(h6.stats.wetCount);
     for (const feat of waterFC.features) {
       for (const [lng, lat] of feat.geometry.coordinates[0]) {
         expect(lng).toBeGreaterThanOrEqual(bounds.minLng - 1e-9);
@@ -197,8 +198,9 @@ describe('SIMULATE Mode: Localized 24-Hour 16x16 (1 km x 1 km) Block Simulation'
     for (const feat of waterGeoJSON.features) {
       expect(feat.geometry.type).toBe('Polygon');
       expect(feat.properties.depth_meters).toBeGreaterThan(0);
-      expect(feat.properties.opacity).toBeGreaterThanOrEqual(0.38);
-      expect(feat.properties.opacity).toBeLessThanOrEqual(0.80);
+      // Soft shoreline: opacity feathers in with depth, capped for terrain/road readability
+      expect(feat.properties.opacity).toBeGreaterThan(0);
+      expect(feat.properties.opacity).toBeLessThanOrEqual(0.82);
     }
   });
 

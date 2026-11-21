@@ -12,7 +12,9 @@ import { BENGALURU_FLOOD_LOCATIONS } from '../data/bengaluruFloodLocations';
 import { getStormDrainsByHierarchy } from '../data/bengaluruStormDrains';
 import { searchPlaces } from '../services/locationiq';
 import { fetchAwarenessAlerts, submitAlertReport } from '../services/awarenessBoard';
-import { fetchHydrologySimulation } from '../services/hydrologyClient';
+import { fetchDirectionsRoutes } from '../services/directionsClient';
+import { fetchCityRainSamples, rainfallAlongCorridor } from '../services/liveRainfall';
+import { sampleDemFromMap } from '../services/terrainDem';
 import { assessRouteOptions } from '../services/routeAssessment';
 import { VEHICLE_PROFILES } from '../types/routing';
 import { DynamicRerouteManager } from '../services/dynamicRerouting';
@@ -38,6 +40,8 @@ import {
   runCityGridSimulationAsync,
   buildWetWaterTilesGeoJSON,
   evaluateHotspotsFromGrid,
+  setCityDemSampler,
+  isCityDemActive,
 } from '../utils/cityGridSimulation';
 
 const EMPTY_FC = { type: 'FeatureCollection', features: [] };
@@ -58,19 +62,57 @@ const PRESET_CORRIDORS = [
     destination: { name: 'EcoSpace Tech Park, Bellandur', coordinates: [77.6848, 12.9260] },
   },
   {
-    label: 'KR Circle → Indiranagar',
+    label: 'KR Circle → Marathahalli',
     origin: { name: 'KR Circle / Vidhana Soudha', coordinates: [77.5946, 12.9716] },
-    destination: { name: 'Indiranagar 100ft Road', coordinates: [77.6408, 12.9784] },
+    destination: { name: 'Marathahalli Bridge', coordinates: [77.7011, 12.9562] },
+  },
+];
+
+// Strictly Two Selectable Flood Rerouting Demonstration Scenarios (Explicitly labelled DEMO / SIMULATED)
+const DEMO_REROUTE_SCENARIOS = [
+  {
+    id: 'demo_scenario_1',
+    badge: 'DEMO / SIMULATED',
+    title: 'Demo Scenario 1: ORR Bellandur Underpass Flood',
+    subtitle: 'Silk Board Junction → EcoSpace Tech Park (Diverts via HSR / Sarjapur Ridge)',
+    demoRainfallMmHr: 90,
+    demoCloggingPct: 70,
+    origin: { name: 'Silk Board Junction', coordinates: [77.6238, 12.9177] },
+    destination: { name: 'EcoSpace Tech Park, Bellandur', coordinates: [77.6848, 12.9260] },
+    simulatedAlert: {
+      id: 'demo_sim_alert_1',
+      title: '[DEMO / SIMULATED] Bellandur ORR Underpass Blocked (56 cm)',
+      description: 'Simulated 56 cm waterlogging on ORR Bellandur–EcoSpace service lane',
+      location_name: 'Bellandur / EcoSpace ORR Underpass',
+      coordinates: [77.6740, 12.9250],
+      water_depth_cm: 56.0,
+      severity: 'CRITICAL',
+      status: 'ACTIVE',
+      is_stranded: false,
+      source: 'DEMO_SIMULATED',
+    },
   },
   {
-    label: 'Koramangala → Rainbow Drive',
-    origin: { name: 'Koramangala Sony World', coordinates: [77.6265, 12.9345] },
-    destination: { name: 'Rainbow Drive Layout', coordinates: [77.7025, 12.9114] },
-  },
-  {
-    label: 'Hebbal → Manyata Tech Park',
-    origin: { name: 'Hebbal Flyover', coordinates: [77.5970, 13.0358] },
-    destination: { name: 'Manyata Tech Park', coordinates: [77.6208, 13.0478] },
+    id: 'demo_scenario_2',
+    badge: 'DEMO / SIMULATED',
+    title: 'Demo Scenario 2: Domlur / Inner Ring Road Valley Flood',
+    subtitle: 'KR Circle / Vidhana Soudha → Marathahalli Bridge (Diverts via Old Airport Ridge)',
+    demoRainfallMmHr: 90,
+    demoCloggingPct: 70,
+    origin: { name: 'KR Circle / Vidhana Soudha', coordinates: [77.5946, 12.9716] },
+    destination: { name: 'Marathahalli Bridge', coordinates: [77.7011, 12.9562] },
+    simulatedAlert: {
+      id: 'demo_sim_alert_2',
+      title: '[DEMO / SIMULATED] Domlur Flyover / IRR Valley Flooded (48 cm)',
+      description: 'Simulated 48 cm road inundation at Domlur Inner Ring Road dip',
+      location_name: 'Domlur Flyover / IRR Valley',
+      coordinates: [77.6387, 12.9609],
+      water_depth_cm: 48.0,
+      severity: 'CRITICAL',
+      status: 'ACTIVE',
+      is_stranded: false,
+      source: 'DEMO_SIMULATED',
+    },
   },
 ];
 
@@ -201,6 +243,10 @@ export default function Map3D() {
 
   // Monotonic request ID guard so stale async simulation calls never overwrite newer runs
   const simulationRequestIdRef = useRef(0);
+  // Separate guard for rerouting so SIMULATE activity can never abort a route calculation
+  const rerouteRequestIdRef = useRef(0);
+  // Resolves when the real Mapbox Terrain-DEM has been loaded for the city flood grid
+  const demPromiseRef = useRef(null);
 
   // Camera view state: 'angled3D' (pitch: 55, bearing: -15) | 'topDown3D' (pitch: 0, bearing: 0)
   const [viewMode, setViewMode] = useState('angled3D');
@@ -250,13 +296,24 @@ export default function Map3D() {
   const [mapClickTarget, setMapClickTarget] = useState(null); // null | 'origin' | 'destination'
   const mapClickTargetRef = useRef(null);
   const [routeAssessment, setRouteAssessment] = useState(null);
+  const routeAssessmentRef = useRef(null);
+  useEffect(() => {
+    routeAssessmentRef.current = routeAssessment;
+  }, [routeAssessment]);
+
   const [selectedRouteId, setSelectedRouteId] = useState('route_primary_arterial');
+  const selectedRouteIdRef = useRef('route_primary_arterial');
+  useEffect(() => {
+    selectedRouteIdRef.current = selectedRouteId;
+  }, [selectedRouteId]);
   const [selectedVehicleType, setSelectedVehicleType] = useState('STANDARD_CAR');
+  const [activeDemoScenarioId, setActiveDemoScenarioId] = useState('demo_scenario_1');
+  const activeDemoScenarioIdRef = useRef('demo_scenario_1');
   const [rerouteNotification, setRerouteNotification] = useState(null);
   const rerouteManagerRef = useRef(new DynamicRerouteManager(3000, 15));
   const [isRerouting, setIsRerouting] = useState(false);
-  const [showRerouteDrains, setShowRerouteDrains] = useState(true);
-  const [showRerouteHotspots, setShowRerouteHotspots] = useState(true);
+  const [showRerouteDrains, setShowRerouteDrains] = useState(false);
+  const [showRerouteHotspots, setShowRerouteHotspots] = useState(false);
   const cityRerouteSimRef = useRef(null);
 
   // Live Open-Meteo Telemetry (current + 24h hourly forecast array) & Awareness Alerts
@@ -302,6 +359,9 @@ export default function Map3D() {
   useEffect(() => {
     mapClickTargetRef.current = mapClickTarget;
   }, [mapClickTarget]);
+
+  // The real Mapbox Terrain-DEM is sampled lazily (first rerouting run) via the map itself; see
+  // ensureCityDem() in executeRerouteEvaluation.
 
   // Fetch passive Open-Meteo telemetry & 24h hourly forecast in background (does not draw layers in IDLE)
   useEffect(() => {
@@ -503,7 +563,7 @@ export default function Map3D() {
         // 2. Building severity layer for hour t
         syncBlockBuildings3Tier(hourState);
 
-        // 3. Persistent Selected 16 × 16 Grid Boundary & Spotlight: keep visible at all times
+        // 3. Persistent Selected 16 × 16 Grid Boundary (Keep surrounding map background as-is)
         if (series.bounds) {
           const boundarySrc = map.getSource('block-boundary-source');
           if (boundarySrc && typeof boundarySrc.setData === 'function') {
@@ -511,7 +571,7 @@ export default function Map3D() {
           }
           const spotlightSrc = map.getSource('block-spotlight-source');
           if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
-            spotlightSrc.setData(buildSpotlightMaskGeoJSON(series.bounds));
+            spotlightSrc.setData(EMPTY_FC);
           }
         }
       }
@@ -525,7 +585,7 @@ export default function Map3D() {
    * Guarantees the selected grid boundary is visible immediately and persists throughout.
    */
   const executeBlock24hSimulation = useCallback(
-    async (bounds, rainMmHr, clogPct, targetHour = 0, shouldFlyToBlock = false) => {
+    async (bounds, rainMmHr, clogPct, targetHour = 6, shouldFlyToBlock = false) => {
       if (!bounds || activeModeRef.current !== 'SIMULATE') return;
 
       const requestId = ++simulationRequestIdRef.current;
@@ -533,11 +593,11 @@ export default function Map3D() {
 
       const map = mapRef.current;
 
-      // 1. Render Spotlight Mask & 1 km × 1 km Block Boundary immediately (Persistent Selection Layer)
+      // 1. Render 1 km × 1 km Block Boundary immediately while keeping surrounding map background as-is
       if (map) {
         const spotlightSrc = map.getSource('block-spotlight-source');
         if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
-          spotlightSrc.setData(buildSpotlightMaskGeoJSON(bounds));
+          spotlightSrc.setData(EMPTY_FC);
         }
 
         const boundarySrc = map.getSource('block-boundary-source');
@@ -648,19 +708,48 @@ export default function Map3D() {
   );
 
   /**
+   * Runs `fn` as soon as the route source exists on the map (waits for `idle` if the style is
+   * still loading) instead of silently skipping the draw.
+   */
+  const runWhenMapReady = useCallback((fn) => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (map.getSource('commute-routes-source')) {
+      fn();
+      return;
+    }
+    const onIdle = () => {
+      if (map.getSource('commute-routes-source')) {
+        map.off('idle', onIdle);
+        fn();
+      }
+    };
+    map.on('idle', onIdle);
+  }, []);
+
+  /**
    * Renders Primary & Safe Alternate routes + Origin/Destination markers in REROUTE mode
    * with automatic route visual distinction, affected hazard section highlight,
    * divergence marker, and automatic Google Maps-style map bounds fitting.
    */
   const syncRerouteMapLayers = useCallback((assessment, activeRouteId, orig, dest) => {
     const map = mapRef.current;
-    if (!map || !map.isStyleLoaded() || activeModeRef.current !== 'REROUTE') return;
+    if (!map || activeModeRef.current !== 'REROUTE') return;
 
     const routeSource = map.getSource('commute-routes-source');
     if (routeSource && assessment) {
       const primary = assessment.primary_route;
       const safe = assessment.safe_alternate_route;
-      const isRerouted = activeRouteId === safe.id;
+      const candidateRoutes =
+        assessment.candidate_routes && assessment.candidate_routes.length > 0
+          ? assessment.candidate_routes
+          : [primary, safe];
+
+      const activeRoute =
+        candidateRoutes.find((r) => r.id === activeRouteId) ||
+        candidateRoutes.find((r) => r.id === assessment.recommended_route_id) ||
+        primary;
+      const effectiveActiveRouteId = activeRoute.id;
 
       const {
         divergencePoint,
@@ -669,45 +758,53 @@ export default function Map3D() {
 
       const features = [];
 
-      // 1. Primary Arterial Corridor Line
+      // 1. Draw non-selected alternative routes first with subtle styling
+      for (const rt of candidateRoutes) {
+        if (rt.id === effectiveActiveRouteId) continue;
+        const isSafeDetour = rt.id === safe.id;
+        features.push({
+          type: 'Feature',
+          properties: {
+            id: rt.id,
+            role: isSafeDetour ? 'SAFE_DETOUR' : 'ALTERNATIVE_CORRIDOR',
+            is_selected: false,
+            passability: rt.passability,
+            color: '#9AA0A6',
+          },
+          geometry: {
+            type: 'LineString',
+            coordinates: rt.coordinates,
+          },
+        });
+      }
+
+      // 2. Draw active selected / recommended route on top with bold stroke
+      const activeIsSafe = activeRoute.id === safe.id;
+      const activeColor =
+        activeRoute.passability === 'IMPASSABLE'
+          ? '#EF4444'
+          : activeRoute.passability === 'CAUTION'
+          ? '#F97316'
+          : activeIsSafe
+          ? '#30D158'
+          : '#0A84FF';
+
       features.push({
         type: 'Feature',
         properties: {
-          id: primary.id,
-          role: 'PRIMARY_CORRIDOR',
-          is_selected: !isRerouted,
-          passability: primary.passability,
-          color: !isRerouted
-            ? primary.passability === 'IMPASSABLE'
-              ? '#ef4444'
-              : primary.passability === 'CAUTION'
-              ? '#f97316'
-              : '#0A84FF'
-            : 'rgba(255, 255, 255, 0.28)',
+          id: activeRoute.id,
+          role: activeIsSafe ? 'SAFE_DETOUR' : 'PRIMARY_CORRIDOR',
+          is_selected: true,
+          passability: activeRoute.passability,
+          color: activeColor,
         },
         geometry: {
           type: 'LineString',
-          coordinates: primary.coordinates,
+          coordinates: activeRoute.coordinates,
         },
       });
 
-      // 2. Safe Alternative Detour Corridor Line
-      features.push({
-        type: 'Feature',
-        properties: {
-          id: safe.id,
-          role: 'SAFE_DETOUR',
-          is_selected: isRerouted,
-          passability: safe.passability,
-          color: isRerouted ? '#30D158' : 'rgba(48, 209, 88, 0.40)',
-        },
-        geometry: {
-          type: 'LineString',
-          coordinates: safe.coordinates,
-        },
-      });
-
-      // 3. Visually identified affected road section (Inundated / Blocked segment in red)
+      // 3. Draw affected road section in bright red on the very top
       if (affectedSectionCoords && affectedSectionCoords.length >= 2) {
         features.push({
           type: 'Feature',
@@ -730,49 +827,61 @@ export default function Map3D() {
         features,
       });
 
-      // Automatically adjust map bounds so complete route from origin to destination is visible
-      const activeCoords = isRerouted ? safe.coordinates : primary.coordinates;
-      if (activeCoords && activeCoords.length > 0) {
-        try {
-          const bounds = new mapboxgl.LngLatBounds();
-          for (const c of activeCoords) {
-            bounds.extend(c);
+      // Automatically adjust map bounds to comfortably fit all candidate routes and endpoints
+      try {
+        const bounds = new mapboxgl.LngLatBounds();
+        for (const rt of candidateRoutes) {
+          if (rt.coordinates) {
+            for (const c of rt.coordinates) {
+              bounds.extend(c);
+            }
           }
-          if (orig?.coordinates) bounds.extend(orig.coordinates);
-          if (dest?.coordinates) bounds.extend(dest.coordinates);
-
-          map.fitBounds(bounds, {
-            padding: { top: 90, bottom: 90, left: 340, right: 90 },
-            duration: 1000,
-            maxZoom: 15.2,
-          });
-        } catch {
-          // ignore if map canvas not ready
         }
+        if (orig?.coordinates) bounds.extend(orig.coordinates);
+        if (dest?.coordinates) bounds.extend(dest.coordinates);
+
+        map.fitBounds(bounds, {
+          padding: { top: 90, bottom: 90, left: 340, right: 90 },
+          duration: 900,
+          maxZoom: 15.2,
+        });
+      } catch {
+        // ignore if map canvas not ready
       }
 
-      // 4. Origin, Destination, Divergence Point, and Hazard Markers
+      // 4. Origin, Destination, Divergence Point, and Hazard Markers with crisp labels
       const markersSource = map.getSource('reroute-markers-source');
       if (markersSource && orig && dest) {
         const markerFeatures = [
           {
             type: 'Feature',
-            properties: { role: 'ORIGIN', label: orig.name, color: '#0A84FF' },
+            properties: {
+              role: 'ORIGIN',
+              badge_label: `🟢 Origin: ${orig.name.split(',')[0]}`,
+              label: orig.name,
+              color: '#0A84FF',
+            },
             geometry: { type: 'Point', coordinates: orig.coordinates },
           },
           {
             type: 'Feature',
-            properties: { role: 'DESTINATION', label: dest.name, color: '#30D158' },
+            properties: {
+              role: 'DESTINATION',
+              badge_label: `🏁 Destination: ${dest.name.split(',')[0]}`,
+              label: dest.name,
+              color: '#30D158',
+            },
             geometry: { type: 'Point', coordinates: dest.coordinates },
           },
         ];
 
         // Mark where rerouting begins
-        if (isRerouted && divergencePoint) {
+        if (effectiveActiveRouteId === safe.id && divergencePoint) {
           markerFeatures.push({
             type: 'Feature',
             properties: {
               role: 'DIVERGENCE',
+              badge_label: '⚠️ Detour Start',
               label: 'Reroute Divergence',
               color: '#F59E0B',
             },
@@ -786,6 +895,7 @@ export default function Map3D() {
             type: 'Feature',
             properties: {
               role: 'HAZARD',
+              badge_label: `🚨 Inundated: ${primary.hazard_points[0].water_depth_cm}cm`,
               label: primary.hazard_points[0].hotspot.name,
               color: '#EF4444',
             },
@@ -808,132 +918,133 @@ export default function Map3D() {
    * Executes City-Wide Bengaluru Flood Risk Assessment & Corridor Rerouting for `REROUTE` mode.
    */
   const executeRerouteEvaluation = useCallback(
-    async (customOrigin = origin, customDest = destination) => {
+    async (
+      customOrigin = origin,
+      customDest = destination,
+      demoScenarioIdOverride = activeDemoScenarioIdRef.current
+    ) => {
       if (activeModeRef.current !== 'REROUTE') return;
 
-      const requestId = ++simulationRequestIdRef.current;
+      const requestId = ++rerouteRequestIdRef.current;
+      const isStale = () =>
+        requestId !== rerouteRequestIdRef.current || activeModeRef.current !== 'REROUTE';
       setIsRerouting(true);
 
-      const effectiveRain =
-        liveWeather.precipitationMm >= 15 ? liveWeather.precipitationMm : 85;
+      try {
+        const activeDemo = DEMO_REROUTE_SCENARIOS.find((d) => d.id === demoScenarioIdOverride);
 
-      fetchHydrologySimulation({
-        rainfallRateMmHr: effectiveRain,
-        cloggingPercent: 60,
-      }).catch(() => {});
+        // 1. Real road geometry (Mapbox Directions, live traffic) + live rainfall (Open-Meteo,
+        //    3x3 lattice across Bengaluru) fetched in parallel.
+        const [directionRoutes, rainSamples] = await Promise.all([
+          fetchDirectionsRoutes(customOrigin, customDest).catch(() => []),
+          fetchCityRainSamples().catch(() => []),
+        ]);
+        if (isStale()) return;
 
-      const citySim = await runCityGridSimulationAsync({
-        rainfallMmHr: effectiveRain,
-        cloggingPercent: 60,
-        shouldAbort: () =>
-          requestId !== simulationRequestIdRef.current ||
-          activeModeRef.current !== 'REROUTE',
-      });
+        // 2. Rainfall input: DEMO scenarios use a clearly-labelled simulated storm; otherwise LIVE data.
+        const liveRain = rainfallAlongCorridor(rainSamples, customOrigin, customDest);
+        const effectiveRain = activeDemo
+          ? activeDemo.demoRainfallMmHr
+          : liveRain != null
+          ? liveRain
+          : Number(liveWeather.precipitationMm) || 0;
+        const rainfallSource = activeDemo
+          ? 'DEMO_SIMULATED_STORM'
+          : liveRain != null
+          ? 'LIVE_OPEN_METEO_GRID'
+          : 'LIVE_OPEN_METEO_POINT';
+        const cloggingPct = activeDemo ? activeDemo.demoCloggingPct : 50;
 
-      if (
-        !citySim ||
-        requestId !== simulationRequestIdRef.current ||
-        activeModeRef.current !== 'REROUTE'
-      ) {
-        return;
-      }
-
-      cityRerouteSimRef.current = citySim;
-
-      const updatedHotspots = evaluateHotspotsFromGrid(citySim, BENGALURU_HOTSPOTS);
-      const activeVehicle = VEHICLE_PROFILES[selectedVehicleType] || VEHICLE_PROFILES.STANDARD_CAR;
-      const assessment = assessRouteOptions(customOrigin, customDest, updatedHotspots, {
-        depthGrid: citySim.depthGrid,
-        alerts: boardAlerts,
-        vehicleProfile: activeVehicle,
-        simulationProvenance: {
-          rainfall_mm_hr: effectiveRain,
-          clogging_pct: 60,
-          source: 'SCS_CN_GRID_SIMULATION',
-          active_closures_count: boardAlerts.filter((a) => a.status === 'ACTIVE' && a.water_depth_cm >= 30).length,
-        },
-      });
-
-      rerouteManagerRef.current.setActiveRouteId(assessment.recommended_route_id);
-      setRouteAssessment(assessment);
-      setSelectedRouteId(assessment.recommended_route_id || assessment.primary_route.id);
-      setIsRerouting(false);
-
-      const map = mapRef.current;
-      if (map && map.isStyleLoaded()) {
-        const bounds = map.getBounds();
-        const viewportBounds = bounds
-          ? {
-              west: bounds.getWest(),
-              east: bounds.getEast(),
-              south: bounds.getSouth(),
-              north: bounds.getNorth(),
-            }
-          : null;
-
-        const cityWaterSrc = map.getSource('flood-water-grid');
-        if (cityWaterSrc) {
-          cityWaterSrc.setData(buildWetWaterTilesGeoJSON(citySim, viewportBounds, 10000));
+        // 3. Make sure the real Mapbox Terrain-DEM is sampled (once) before building the city flood grid
+        if (!demPromiseRef.current && mapRef.current) {
+          demPromiseRef.current = sampleDemFromMap(mapRef.current).then((sampler) => {
+            if (sampler) setCityDemSampler(sampler);
+            return sampler;
+          });
+        }
+        if (demPromiseRef.current) {
+          await demPromiseRef.current;
+          if (isStale()) return;
         }
 
-        if (map.getLayer('bbmp-storm-drains-line')) {
-          map.setLayoutProperty(
-            'bbmp-storm-drains-line',
-            'visibility',
-            showRerouteDrains ? 'visible' : 'none'
-          );
-        }
-        if (map.getLayer('bbmp-flood-hotspots-circle')) {
-          map.setLayoutProperty(
-            'bbmp-flood-hotspots-circle',
-            'visibility',
-            showRerouteHotspots ? 'visible' : 'none'
-          );
-        }
-
-        syncRerouteMapLayers(
-          assessment,
-          assessment.recommended_route_id,
-          customOrigin,
-          customDest
-        );
-      }
-
-      if (assessment.primary_route.hazard_points.length > 0) {
-        const worst = assessment.primary_route.hazard_points[0];
-        const flagTitle = `Corridor Alert: ${worst.hotspot.name}`;
-        setBoardAlerts((prev) => {
-          if (prev.some((a) => a.title === flagTitle)) return prev;
-          submitAlertReport({
-            title: flagTitle,
-            description: `Waterlogged corridor on ${customOrigin.name} → ${customDest.name} (${worst.water_depth_cm} cm).`,
-            location_name: worst.hotspot.locality || worst.hotspot.name,
-            coordinates: worst.hotspot.coordinates,
-            water_depth_cm: worst.water_depth_cm,
-            severity: worst.water_depth_cm >= 80 ? 'CRITICAL' : 'SEVERE',
-            is_stranded: false,
-          }).catch(() => {});
-          return [
-            {
-              id: `flag_${Date.now()}`,
-              title: flagTitle,
-              location_name: worst.hotspot.locality || worst.hotspot.name,
-              coordinates: worst.hotspot.coordinates,
-              water_depth_cm: worst.water_depth_cm,
-              severity: worst.water_depth_cm >= 80 ? 'CRITICAL' : 'SEVERE',
-            },
-            ...prev,
-          ];
+        const citySim = await runCityGridSimulationAsync({
+          rainfallMmHr: effectiveRain,
+          cloggingPercent: cloggingPct,
+          shouldAbort: isStale,
         });
+        if (!citySim || isStale()) return;
+
+        cityRerouteSimRef.current = citySim;
+
+        const updatedHotspots = evaluateHotspotsFromGrid(citySim, BENGALURU_HOTSPOTS);
+        const activeVehicle =
+          VEHICLE_PROFILES[selectedVehicleType] || VEHICLE_PROFILES.STANDARD_CAR;
+
+        // Include DEMO / SIMULATED scenario alert only when one of the two demo scenarios is selected
+        const evaluationAlerts = activeDemo
+          ? [activeDemo.simulatedAlert, ...boardAlerts]
+          : boardAlerts;
+
+        const assessment = assessRouteOptions(customOrigin, customDest, updatedHotspots, {
+          depthGrid: citySim.depthGrid,
+          alerts: evaluationAlerts,
+          vehicleProfile: activeVehicle,
+          externalRoutes: directionRoutes,
+          simulationProvenance: {
+            rainfall_mm_hr: Number(effectiveRain.toFixed(1)),
+            clogging_pct: cloggingPct,
+            source: 'CITY_GRID_MODEL',
+            rainfall_source: rainfallSource,
+            routing_source:
+              directionRoutes.length > 0 ? 'MAPBOX_DIRECTIONS_TRAFFIC' : 'ROAD_GRAPH_APPROXIMATE',
+            terrain_source: isCityDemActive() ? 'MAPBOX_TERRAIN_DEM_V1' : 'SYNTHETIC_TERRAIN',
+            active_closures_count: evaluationAlerts.filter(
+              (a) => a.status === 'ACTIVE' && a.water_depth_cm >= 30
+            ).length,
+          },
+        });
+
+        const autoRecommendedId =
+          assessment.recommended_route_id || assessment.primary_route.id;
+        rerouteManagerRef.current.setActiveRouteId(autoRecommendedId);
+        routeAssessmentRef.current = assessment;
+        selectedRouteIdRef.current = autoRecommendedId;
+        setRouteAssessment(assessment);
+        setSelectedRouteId(autoRecommendedId);
+
+        // Keep Rerouting Page free of SWD drain lines, BBMP hotspot circles, and stray blue water tiles
+        const map = mapRef.current;
+        if (map) {
+          const cityWaterSrc = map.getSource('flood-water-grid');
+          if (cityWaterSrc && typeof cityWaterSrc.setData === 'function') {
+            cityWaterSrc.setData(EMPTY_FC);
+          }
+          if (map.getLayer('bbmp-storm-drains-line')) {
+            map.setLayoutProperty('bbmp-storm-drains-line', 'visibility', 'none');
+          }
+          if (map.getLayer('bbmp-flood-hotspots-circle')) {
+            map.setLayoutProperty('bbmp-flood-hotspots-circle', 'visibility', 'none');
+          }
+        }
+
+        // Draw as soon as the route source exists (waits for the map instead of silently skipping)
+        runWhenMapReady(() =>
+          syncRerouteMapLayers(assessment, autoRecommendedId, customOrigin, customDest)
+        );
+      } catch (err) {
+        console.error('Reroute evaluation failed:', err);
+      } finally {
+        if (requestId === rerouteRequestIdRef.current) {
+          setIsRerouting(false);
+        }
       }
     },
     [
       origin,
       destination,
       liveWeather.precipitationMm,
-      showRerouteDrains,
-      showRerouteHotspots,
       syncRerouteMapLayers,
+      runWhenMapReady,
       selectedVehicleType,
       boardAlerts,
     ]
@@ -944,9 +1055,11 @@ export default function Map3D() {
   // ============================================================================
   const handleEnterSimulateMode = useCallback(() => {
     simulationRequestIdRef.current++;
+    rerouteRequestIdRef.current++;
+    setIsRerouting(false);
     setIsPlaying24h(false);
-    setCurrentHour(0);
-    currentHourRef.current = 0;
+    setCurrentHour(6);
+    currentHourRef.current = 6;
     clearModeLayers(mapRef.current);
     block24hSeriesRef.current = null;
     cityRerouteSimRef.current = null;
@@ -978,11 +1091,11 @@ export default function Map3D() {
       }
       const spotlightSrc = map.getSource('block-spotlight-source');
       if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
-        spotlightSrc.setData(buildSpotlightMaskGeoJSON(defaultBounds));
+        spotlightSrc.setData(EMPTY_FC);
       }
     }
 
-    executeBlock24hSimulation(defaultBounds, rainfallRef.current, cloggingRef.current, 0, true);
+    executeBlock24hSimulation(defaultBounds, rainfallRef.current, cloggingRef.current, 6, true);
   }, [executeBlock24hSimulation]);
 
   const handleEnterRerouteMode = useCallback(() => {
@@ -1009,12 +1122,13 @@ export default function Map3D() {
     setActiveMode('REROUTE');
 
     setTimeout(() => {
-      executeRerouteEvaluation(origin, destination);
+      executeRerouteEvaluation(origin, destination, activeDemoScenarioIdRef.current);
     }, 0);
   }, [executeRerouteEvaluation, origin, destination]);
 
   const handleExitToIdle = useCallback(() => {
     simulationRequestIdRef.current++;
+    rerouteRequestIdRef.current++;
     setIsPlaying24h(false);
     setCurrentHour(0);
     currentHourRef.current = 0;
@@ -1104,7 +1218,7 @@ export default function Map3D() {
           (layer) => layer.type === 'symbol' && layer.layout && layer.layout['text-field']
         )?.id;
 
-        // 2. Inverted Spotlight Mask Layer (SIMULATE mode only — empty in IDLE)
+        // 2. Spotlight Mask Layer (Disabled / opacity 0 so surrounding map background remains as-is)
         mapInstance.addSource('block-spotlight-source', {
           type: 'geojson',
           data: EMPTY_FC,
@@ -1116,15 +1230,15 @@ export default function Map3D() {
             source: 'block-spotlight-source',
             paint: {
               'fill-color': '#09090B',
-              'fill-opacity': 0.58,
+              'fill-opacity': 0.0,
             },
           },
           labelLayerId
         );
 
-        // 3. Vibrant Solid Water Fills (No Dark Navy / Near-Black, Zero Patterns/Lines):
-        //    Shallow: Light Cyan (#7DEBFF) -> Moderate: Sky Blue (#38BDF8)
-        //    -> Deep: Bright Blue (#168BEB) -> Very Deep: Electric Blue (#075EDB)
+        // 3. Smooth Continuous Water Gradient Fills (Translucent so terrain, roads & buildings stay readable):
+        //    0.10m: Light Cyan (#7DEBFF) -> 0.25m: Aqua (#56D1FB) -> 0.45m: Sky Blue (#38BDF8)
+        //    -> 0.68m: Bright Blue (#168BEB) -> 0.95m: Deep Electric Blue (#075EDB)
         mapInstance.addSource('block-water-source', {
           type: 'geojson',
           data: EMPTY_FC,
@@ -1139,23 +1253,25 @@ export default function Map3D() {
                 'interpolate',
                 ['linear'],
                 ['get', 'depth_meters'],
-                0.10,
-                WATER_DEPTH_PALETTE.SHALLOW,
-                0.30,
-                WATER_DEPTH_PALETTE.MODERATE,
-                0.60,
-                WATER_DEPTH_PALETTE.DEEP,
-                0.80,
-                WATER_DEPTH_PALETTE.VERY_DEEP,
+                0.02, '#D4F8FF',
+                0.10, '#A3EEFF',
+                0.20, '#74DEFF',
+                0.32, '#47C9FA',
+                0.48, '#27AEF2',
+                0.65, '#1A8FE6',
+                0.82, '#1470D6',
+                1.00, '#0B52B8',
+                1.40, '#083D91',
               ],
               'fill-opacity': ['get', 'opacity'],
-              'fill-outline-color': 'transparent',
+              // No antialiasing between adjacent sub-cells => no seams, continuous water surface
+              'fill-antialias': false,
             },
           },
           labelLayerId
         );
 
-        // 4. Crisp 1 km × 1 km Block Boundary & 16 × 16 Grid Overlay (SIMULATE mode only — empty in IDLE)
+        // 4. Crisp 1 km × 1 km Block Boundary & Subtle 16 × 16 Grid Overlay (SIMULATE mode only — empty in IDLE)
         mapInstance.addSource('block-boundary-source', {
           type: 'geojson',
           data: EMPTY_FC,
@@ -1170,15 +1286,15 @@ export default function Map3D() {
                 'case',
                 ['get', 'is_perimeter'],
                 '#38BDF8',
-                'rgba(56, 189, 248, 0.40)',
+                'rgba(56, 189, 248, 0.18)',
               ],
               'line-width': [
                 'case',
                 ['get', 'is_perimeter'],
-                3.0,
-                1.0,
+                2.6,
+                0.75,
               ],
-              'line-opacity': 0.95,
+              'line-opacity': 0.92,
             },
           },
           labelLayerId
@@ -1286,20 +1402,38 @@ export default function Map3D() {
           type: 'geojson',
           data: EMPTY_FC,
         });
-        mapInstance.addLayer(
-          {
-            id: 'commute-routes-line',
-            type: 'line',
-            source: 'commute-routes-source',
-            layout: { 'line-join': 'round', 'line-cap': 'round' },
-            paint: {
-              'line-color': ['get', 'color'],
-              'line-width': ['case', ['get', 'is_selected'], 5.5, 3.0],
-              'line-opacity': ['case', ['get', 'is_selected'], 0.96, 0.45],
-            },
+        // Route layers are added on TOP of the style (no beforeId) so 3D buildings, labels and
+        // water layers can never hide a route line.
+        mapInstance.addLayer({
+          id: 'commute-routes-casing',
+          type: 'line',
+          source: 'commute-routes-source',
+          layout: {
+            'line-join': 'round',
+            'line-cap': 'round',
+            'line-sort-key': ['case', ['get', 'is_selected'], 2, 1],
           },
-          labelLayerId
-        );
+          paint: {
+            'line-color': '#0B0B0D',
+            'line-width': ['case', ['get', 'is_selected'], 9.5, 6],
+            'line-opacity': ['case', ['get', 'is_selected'], 0.9, 0.55],
+          },
+        });
+        mapInstance.addLayer({
+          id: 'commute-routes-line',
+          type: 'line',
+          source: 'commute-routes-source',
+          layout: {
+            'line-join': 'round',
+            'line-cap': 'round',
+            'line-sort-key': ['case', ['get', 'is_selected'], 2, 1],
+          },
+          paint: {
+            'line-color': ['get', 'color'],
+            'line-width': ['case', ['get', 'is_selected'], 6, 3.5],
+            'line-opacity': ['case', ['get', 'is_selected'], 1, 0.7],
+          },
+        });
 
         mapInstance.addSource('reroute-markers-source', {
           type: 'geojson',
@@ -1314,6 +1448,23 @@ export default function Map3D() {
             'circle-color': ['get', 'color'],
             'circle-stroke-width': 2,
             'circle-stroke-color': '#FFFFFF',
+          },
+        });
+        mapInstance.addLayer({
+          id: 'reroute-markers-label',
+          type: 'symbol',
+          source: 'reroute-markers-source',
+          layout: {
+            'text-field': ['get', 'badge_label'],
+            'text-size': 11,
+            'text-offset': [0, 1.2],
+            'text-anchor': 'top',
+            'text-allow-overlap': true,
+          },
+          paint: {
+            'text-color': '#FFFFFF',
+            'text-halo-color': '#141416',
+            'text-halo-width': 2,
           },
         });
 
@@ -1477,22 +1628,22 @@ export default function Map3D() {
           setSelectedBlockBounds(newBounds);
           selectedBlockBoundsRef.current = newBounds;
 
-          // 7. Keep the new grid visible IMMEDIATELY
+          // 7. Keep the new grid visible IMMEDIATELY while preserving surrounding map background as-is
           if (boundarySrc && typeof boundarySrc.setData === 'function') {
             boundarySrc.setData(buildBlockBoundaryGeoJSON(newBounds));
           }
           if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
-            spotlightSrc.setData(buildSpotlightMaskGeoJSON(newBounds));
+            spotlightSrc.setData(EMPTY_FC);
           }
 
-          // 8. Initialize the new simulation at Hour 0
-          setCurrentHour(0);
-          currentHourRef.current = 0;
+          // 8. Initialize the new simulation at Peak Storm Hour 6 (or scrub 0..24)
+          setCurrentHour(6);
+          currentHourRef.current = 6;
           executeBlock24hSimulationRef.current(
             newBounds,
             rainfallRef.current,
             cloggingRef.current,
-            0,
+            6,
             true
           );
         } else if (activeModeRef.current === 'REROUTE' && mapClickTargetRef.current) {
@@ -1500,22 +1651,24 @@ export default function Map3D() {
             name: `Map Pin (${lat.toFixed(4)}°N, ${lng.toFixed(4)}°E)`,
             coordinates: [Number(lng.toFixed(6)), Number(lat.toFixed(6))],
           };
+          setActiveDemoScenarioId(null);
+          activeDemoScenarioIdRef.current = null;
           if (mapClickTargetRef.current === 'origin') {
             setOrigin(pickedPoint);
             setOriginQuery(pickedPoint.name);
             originRef.current = pickedPoint;
-            executeRerouteEvaluation(pickedPoint, destinationRef.current || destination);
+            executeRerouteEvaluation(pickedPoint, destinationRef.current || destination, null);
           } else {
             setDestination(pickedPoint);
             setDestQuery(pickedPoint.name);
             destinationRef.current = pickedPoint;
-            executeRerouteEvaluation(originRef.current || origin, pickedPoint);
+            executeRerouteEvaluation(originRef.current || origin, pickedPoint, null);
           }
           setMapClickTarget(null);
         }
       };
 
-      // Re-sync 3-tier buildings in SIMULATE mode or viewport water in REROUTE mode on moveend
+      // Re-sync 3-tier buildings in SIMULATE mode on moveend
       const handleMoveEnd = () => {
         if (activeModeRef.current === 'SIMULATE') {
           // Always ensure the selected 16×16 grid boundary stays visible on map move
@@ -1527,7 +1680,7 @@ export default function Map3D() {
             }
             const spotlightSrc = mapInstance.getSource('block-spotlight-source');
             if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
-              spotlightSrc.setData(buildSpotlightMaskGeoJSON(activeBounds));
+              spotlightSrc.setData(EMPTY_FC);
             }
           }
 
@@ -1537,21 +1690,10 @@ export default function Map3D() {
               block24hSeriesRef.current.hours[0];
             syncBlockBuildings3TierRef.current(activeHourState);
           }
-        } else if (activeModeRef.current === 'REROUTE' && cityRerouteSimRef.current) {
-          const bounds = mapInstance.getBounds();
-          const viewportBounds = bounds
-            ? {
-                west: bounds.getWest(),
-                east: bounds.getEast(),
-                south: bounds.getSouth(),
-                north: bounds.getNorth(),
-              }
-            : null;
+        } else if (activeModeRef.current === 'REROUTE') {
           const cityWaterSrc = mapInstance.getSource('flood-water-grid');
-          if (cityWaterSrc) {
-            cityWaterSrc.setData(
-              buildWetWaterTilesGeoJSON(cityRerouteSimRef.current, viewportBounds, 10000)
-            );
+          if (cityWaterSrc && typeof cityWaterSrc.setData === 'function') {
+            cityWaterSrc.setData(EMPTY_FC);
           }
         }
       };
@@ -1566,12 +1708,49 @@ export default function Map3D() {
         }
       };
 
+      // Handle clicking on candidate route lines directly on the map in REROUTE mode
+      const handleRouteClick = (e) => {
+        if (activeModeRef.current !== 'REROUTE') return;
+        const feat = e.features?.[0];
+        const routeId = feat?.properties?.id;
+        if (routeId && routeId !== 'affected_hazard_section') {
+          setSelectedRouteId(routeId);
+          selectedRouteIdRef.current = routeId;
+          if (routeAssessmentRef.current) {
+            syncRerouteMapLayers(
+              routeAssessmentRef.current,
+              routeId,
+              originRef.current,
+              destinationRef.current
+            );
+          }
+        }
+      };
+
+      const handleRouteMouseEnter = () => {
+        if (activeModeRef.current === 'REROUTE') {
+          mapInstance.getCanvas().style.cursor = 'pointer';
+        }
+      };
+
+      const handleRouteMouseLeave = () => {
+        if (activeModeRef.current === 'REROUTE' && !mapClickTargetRef.current) {
+          mapInstance.getCanvas().style.cursor = '';
+        }
+      };
+
       mapInstance.on('click', handleMapClick);
+      mapInstance.on('click', 'commute-routes-line', handleRouteClick);
+      mapInstance.on('mouseenter', 'commute-routes-line', handleRouteMouseEnter);
+      mapInstance.on('mouseleave', 'commute-routes-line', handleRouteMouseLeave);
       mapInstance.on('moveend', handleMoveEnd);
       mapInstance.on('idle', handleMapIdle);
 
       return () => {
         mapInstance.off('click', handleMapClick);
+        mapInstance.off('click', 'commute-routes-line', handleRouteClick);
+        mapInstance.off('mouseenter', 'commute-routes-line', handleRouteMouseEnter);
+        mapInstance.off('mouseleave', 'commute-routes-line', handleRouteMouseLeave);
         mapInstance.off('moveend', handleMoveEnd);
         mapInstance.off('idle', handleMapIdle);
         mapInstance.remove();
@@ -1973,7 +2152,7 @@ export default function Map3D() {
             </div>
           )}
 
-          {/* Peak Rainfall Intensity Slider (0 - 300 mm/hr) */}
+          {/* Peak Rainfall Intensity Slider (0 - 300 mm/hr) — Wired directly to 24h model recalculation */}
           <div className="sim-control-group">
             <div className="sim-control-label">
               <span>Peak Storm Rainfall</span>
@@ -1985,13 +2164,19 @@ export default function Map3D() {
               max={300}
               step={5}
               value={rainfallMmHr}
-              onChange={(e) => setRainfallMmHr(Number(e.target.value))}
+              onChange={(e) => {
+                const nextRain = Number(e.target.value);
+                setRainfallMmHr(nextRain);
+                rainfallRef.current = nextRain;
+                setIsPlaying24h(false);
+                // Simulation re-runs only when the user presses "Run / Update 24h Simulation"
+              }}
               className="sim-slider"
               aria-label="Peak storm rainfall intensity in millimeters per hour"
             />
           </div>
 
-          {/* Drain Clogging Slider (0 - 100%) */}
+          {/* Drain Clogging Slider (0 - 100%) — Wired directly to 24h model recalculation */}
           <div className="sim-control-group">
             <div className="sim-control-label">
               <span>Drain Clogging</span>
@@ -2003,7 +2188,13 @@ export default function Map3D() {
               max={100}
               step={5}
               value={cloggingPercent}
-              onChange={(e) => setCloggingPercent(Number(e.target.value))}
+              onChange={(e) => {
+                const nextClog = Number(e.target.value);
+                setCloggingPercent(nextClog);
+                cloggingRef.current = nextClog;
+                setIsPlaying24h(false);
+                // Simulation re-runs only when the user presses "Run / Update 24h Simulation"
+              }}
               className="sim-slider"
               aria-label="Drain clogging percentage"
             />
@@ -2016,11 +2207,12 @@ export default function Map3D() {
               disabled={!selectedBlockBounds || isSimulatingBlock}
               onClick={() => {
                 setIsPlaying24h(false);
+                const targetHr = currentHour > 0 ? currentHour : 6;
                 executeBlock24hSimulation(
                   selectedBlockBounds,
                   rainfallMmHr,
                   cloggingPercent,
-                  currentHour,
+                  targetHr,
                   false
                 );
               }}
@@ -2044,7 +2236,7 @@ export default function Map3D() {
           {/* Strict 3-Tier Building Flood Severity Legend & Water Depth Palette */}
           <div className="sim-metrics">
             <div className="sim-section-caption">
-              Building Flood Severity Legend (Inside 16&times;16 Block)
+              Building Spatial Flood Exposure (Estimated from 16&times;16 Cell Depth)
             </div>
 
             <div className="sim-legend-row">
@@ -2111,13 +2303,26 @@ export default function Map3D() {
 
             <div className="sim-divider" />
 
-            {/* Vibrant Solid Water Depth Palette Bar */}
-            <div className="sim-section-caption">Water Depth Palette (Solid Fills)</div>
-            <div className="water-palette-bar">
-              <span style={{ backgroundColor: WATER_DEPTH_PALETTE.SHALLOW }}>Shallow</span>
-              <span style={{ backgroundColor: WATER_DEPTH_PALETTE.MODERATE }}>Moderate</span>
-              <span style={{ backgroundColor: WATER_DEPTH_PALETTE.DEEP }}>Deep</span>
-              <span style={{ backgroundColor: WATER_DEPTH_PALETTE.VERY_DEEP }}>Very Deep</span>
+            {/* Continuous Water Depth Gradient Bar */}
+            <div className="sim-section-caption">Simulated Water Depth Gradient (0.02m – 1.40m+)</div>
+            <div
+              className="water-palette-bar"
+              style={{
+                background:
+                  'linear-gradient(90deg, #D4F8FF 0%, #A3EEFF 12%, #74DEFF 24%, #47C9FA 38%, #27AEF2 52%, #1A8FE6 66%, #1470D6 80%, #0B52B8 92%, #083D91 100%)',
+                display: 'flex',
+                justifyContent: 'space-between',
+                padding: '3px 6px',
+                borderRadius: '6px',
+                fontSize: '10px',
+                color: '#0A0A0C',
+                fontWeight: 600,
+              }}
+            >
+              <span>0.02m</span>
+              <span>0.30m</span>
+              <span style={{ color: '#fff' }}>0.65m</span>
+              <span style={{ color: '#fff' }}>1.40m+</span>
             </div>
 
             {activeHourState && (
@@ -2131,7 +2336,7 @@ export default function Map3D() {
                     </div>
                   </div>
                   <div>
-                    <div className="sim-stat-label">Base Ponding</div>
+                    <div className="sim-stat-label">Mean Wet Depth</div>
                     <div className="sim-stat-val">
                       {activeHourState.metrics.baseDepthM} m
                     </div>
@@ -2266,33 +2471,21 @@ export default function Map3D() {
       )}
 
       {/* =====================================================================
-          MODE 2: REROUTE — Full Bengaluru Flood Risk & Corridor Rerouting Panel
-          (Independent of 16x16 block & without 24-hour playback timeline)
+          MODE 2: REROUTE — Google Maps-Style Directions & Flood-Aware Rerouting
+          (Clean map view: no SWD drain lines, no BBMP hotspot dots, no blue tiles)
           ===================================================================== */}
       {activeMode === 'REROUTE' && (
         <aside className="sim-panel" aria-label="Bengaluru Flood Rerouting Controls">
           <div className="sim-panel-header">
             <div>
-              <div className="sim-panel-title">Bengaluru Flood Rerouting</div>
+              <div className="sim-panel-title">Bengaluru Flood Directions</div>
               <div className="sim-panel-subtitle">
-                City-Wide SWD &amp; Corridor Risk Assessment
+                Flood-Aware Routing &amp; Automatic Corridor Diversion
               </div>
             </div>
-            <span className="sim-badge sim-badge-live">City-Wide</span>
-          </div>
-
-          {/* Live Open-Meteo Telemetry Strip */}
-          <div className="sim-weather-strip">
-            <div className="sim-weather-item">
-              <span className="sim-weather-label">Open-Meteo Rain</span>
-              <span className="sim-weather-val">{liveWeather.precipitationMm} mm/hr</span>
-            </div>
-            <div className="sim-weather-item">
-              <span className="sim-weather-label">Conditions</span>
-              <span className="sim-weather-val">
-                {liveWeather.tempC}°C &middot; {liveWeather.humidityPct}% RH
-              </span>
-            </div>
+            <span className="sim-badge sim-badge-live">
+              {activeDemoScenarioId ? 'DEMO / SIMULATED' : 'Bengaluru Grid'}
+            </span>
           </div>
 
           {/* Origin & Destination with LocationIQ Search + Map Click Picker */}
@@ -2314,7 +2507,36 @@ export default function Map3D() {
                 type="text"
                 value={originQuery}
                 onChange={(e) => handleOriginSearchChange(e.target.value)}
-                placeholder="Search Origin via LocationIQ..."
+                onKeyDown={async (e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (originSuggestions.length > 0) {
+                      const s = originSuggestions[0];
+                      const newOrig = { name: s.name, coordinates: s.coordinates };
+                      setActiveDemoScenarioId(null);
+                      activeDemoScenarioIdRef.current = null;
+                      setOrigin(newOrig);
+                      originRef.current = newOrig;
+                      setOriginQuery(s.name);
+                      setOriginSuggestions([]);
+                      executeRerouteEvaluation(newOrig, destinationRef.current || destination, null);
+                    } else if (originQuery.trim().length >= 2) {
+                      const results = await searchPlaces(originQuery);
+                      if (results.length > 0) {
+                        const s = results[0];
+                        const newOrig = { name: s.name, coordinates: s.coordinates };
+                        setActiveDemoScenarioId(null);
+                        activeDemoScenarioIdRef.current = null;
+                        setOrigin(newOrig);
+                        originRef.current = newOrig;
+                        setOriginQuery(s.name);
+                        setOriginSuggestions([]);
+                        executeRerouteEvaluation(newOrig, destinationRef.current || destination, null);
+                      }
+                    }
+                  }
+                }}
+                placeholder="Search Origin in Bengaluru..."
                 className="sim-text-input"
               />
               {originSuggestions.length > 0 && (
@@ -2325,11 +2547,13 @@ export default function Map3D() {
                       type="button"
                       onClick={() => {
                         const newOrig = { name: s.name, coordinates: s.coordinates };
+                        setActiveDemoScenarioId(null);
+                        activeDemoScenarioIdRef.current = null;
                         setOrigin(newOrig);
                         originRef.current = newOrig;
                         setOriginQuery(s.name);
                         setOriginSuggestions([]);
-                        executeRerouteEvaluation(newOrig, destinationRef.current || destination);
+                        executeRerouteEvaluation(newOrig, destinationRef.current || destination, null);
                       }}
                       className="sim-suggestion-item"
                     >
@@ -2352,7 +2576,7 @@ export default function Map3D() {
                   destinationRef.current = nextDest;
                   setOriginQuery(nextOrigin.name);
                   setDestQuery(nextDest.name);
-                  executeRerouteEvaluation(nextOrigin, nextDest);
+                  executeRerouteEvaluation(nextOrigin, nextDest, activeDemoScenarioIdRef.current);
                 }}
                 className="sim-pick-btn"
                 style={{ fontSize: '10px', padding: '2px 8px' }}
@@ -2383,7 +2607,36 @@ export default function Map3D() {
                 type="text"
                 value={destQuery}
                 onChange={(e) => handleDestSearchChange(e.target.value)}
-                placeholder="Search Destination via LocationIQ..."
+                onKeyDown={async (e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (destSuggestions.length > 0) {
+                      const s = destSuggestions[0];
+                      const newDest = { name: s.name, coordinates: s.coordinates };
+                      setActiveDemoScenarioId(null);
+                      activeDemoScenarioIdRef.current = null;
+                      setDestination(newDest);
+                      destinationRef.current = newDest;
+                      setDestQuery(s.name);
+                      setDestSuggestions([]);
+                      executeRerouteEvaluation(originRef.current || origin, newDest, null);
+                    } else if (destQuery.trim().length >= 2) {
+                      const results = await searchPlaces(destQuery);
+                      if (results.length > 0) {
+                        const s = results[0];
+                        const newDest = { name: s.name, coordinates: s.coordinates };
+                        setActiveDemoScenarioId(null);
+                        activeDemoScenarioIdRef.current = null;
+                        setDestination(newDest);
+                        destinationRef.current = newDest;
+                        setDestQuery(s.name);
+                        setDestSuggestions([]);
+                        executeRerouteEvaluation(originRef.current || origin, newDest, null);
+                      }
+                    }
+                  }
+                }}
+                placeholder="Search Destination in Bengaluru..."
                 className="sim-text-input"
               />
               {destSuggestions.length > 0 && (
@@ -2394,11 +2647,13 @@ export default function Map3D() {
                       type="button"
                       onClick={() => {
                         const newDest = { name: s.name, coordinates: s.coordinates };
+                        setActiveDemoScenarioId(null);
+                        activeDemoScenarioIdRef.current = null;
                         setDestination(newDest);
                         destinationRef.current = newDest;
                         setDestQuery(s.name);
                         setDestSuggestions([]);
-                        executeRerouteEvaluation(originRef.current || origin, newDest);
+                        executeRerouteEvaluation(originRef.current || origin, newDest, null);
                       }}
                       className="sim-suggestion-item"
                     >
@@ -2410,26 +2665,56 @@ export default function Map3D() {
             </div>
           </div>
 
-          {/* Preset Commute Corridors */}
-          <div className="sim-preset-grid">
-            {PRESET_CORRIDORS.map((c, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => {
-                  setOrigin(c.origin);
-                  setDestination(c.destination);
-                  originRef.current = c.origin;
-                  destinationRef.current = c.destination;
-                  setOriginQuery(c.origin.name);
-                  setDestQuery(c.destination.name);
-                  executeRerouteEvaluation(c.origin, c.destination);
-                }}
-                className="sim-preset-btn"
-              >
-                {c.label}
-              </button>
-            ))}
+          {/* Strictly Two Selectable Flood Rerouting Demo Scenarios (Explicitly labelled DEMO / SIMULATED) */}
+          <div className="sim-control-group" style={{ marginTop: '4px' }}>
+            <div className="sim-section-caption">
+              Flood Rerouting Demo Scenarios (DEMO / SIMULATED)
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {DEMO_REROUTE_SCENARIOS.map((demo) => {
+                const isActiveDemo = activeDemoScenarioId === demo.id;
+                return (
+                  <button
+                    key={demo.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveDemoScenarioId(demo.id);
+                      activeDemoScenarioIdRef.current = demo.id;
+                      setOrigin(demo.origin);
+                      setDestination(demo.destination);
+                      originRef.current = demo.origin;
+                      destinationRef.current = demo.destination;
+                      setOriginQuery(demo.origin.name);
+                      setDestQuery(demo.destination.name);
+                      executeRerouteEvaluation(demo.origin, demo.destination, demo.id);
+                    }}
+                    className={`sim-route-card ${isActiveDemo ? 'selected' : ''}`}
+                    style={{ textAlign: 'left', padding: '8px 10px', cursor: 'pointer' }}
+                  >
+                    <div className="sim-route-card-top">
+                      <span className="sim-route-name" style={{ fontSize: '12px' }}>
+                        {demo.title}
+                      </span>
+                      <span
+                        className="sim-route-status status-caution"
+                        style={{ fontSize: '9px' }}
+                      >
+                        {demo.badge}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '11px',
+                        color: 'rgba(255,255,255,0.7)',
+                        marginTop: '3px',
+                      }}
+                    >
+                      {demo.subtitle}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {/* Billboard Alert Panel (Dynamic Island Inspired) */}
@@ -2461,6 +2746,13 @@ export default function Map3D() {
                   type="button"
                   onClick={() => {
                     setSelectedVehicleType(v.id);
+                    setTimeout(() => {
+                      executeRerouteEvaluation(
+                        originRef.current || origin,
+                        destinationRef.current || destination,
+                        activeDemoScenarioIdRef.current
+                      );
+                    }, 0);
                   }}
                   className={`sim-vehicle-btn ${selectedVehicleType === v.id ? 'active' : ''}`}
                   title={v.description}
@@ -2472,34 +2764,34 @@ export default function Map3D() {
             </div>
           </div>
 
-          {/* City-Wide SWD Drains & BBMP Flood Hotspots Overlay Toggles */}
-          <div className="sim-layer-toggles">
-            <label className="sim-check-label">
-              <input
-                type="checkbox"
-                checked={showRerouteDrains}
-                onChange={(e) => setShowRerouteDrains(e.target.checked)}
-              />
-              <span>SWD Drains (1,033)</span>
-            </label>
-            <label className="sim-check-label">
-              <input
-                type="checkbox"
-                checked={showRerouteHotspots}
-                onChange={(e) => setShowRerouteHotspots(e.target.checked)}
-              />
-              <span>BBMP Hotspots (398)</span>
-            </label>
-          </div>
-
           <div className="sim-action-row">
             <button
               type="button"
               disabled={isRerouting}
-              onClick={() => executeRerouteEvaluation(origin, destination)}
+              onClick={async () => {
+                let currentOrig = originRef.current || origin;
+                let currentDest = destinationRef.current || destination;
+                if (originQuery && originQuery.trim() !== currentOrig.name) {
+                  const oRes = await searchPlaces(originQuery);
+                  if (oRes.length > 0) {
+                    currentOrig = { name: oRes[0].name, coordinates: oRes[0].coordinates };
+                    setOrigin(currentOrig);
+                    originRef.current = currentOrig;
+                  }
+                }
+                if (destQuery && destQuery.trim() !== currentDest.name) {
+                  const dRes = await searchPlaces(destQuery);
+                  if (dRes.length > 0) {
+                    currentDest = { name: dRes[0].name, coordinates: dRes[0].coordinates };
+                    setDestination(currentDest);
+                    destinationRef.current = currentDest;
+                  }
+                }
+                executeRerouteEvaluation(currentOrig, currentDest, activeDemoScenarioIdRef.current);
+              }}
               className="sim-run-btn"
             >
-              {isRerouting ? 'Evaluating Corridors...' : 'Evaluate Flood-Safe Routes'}
+              {isRerouting ? 'Computing Directions...' : 'Recalculate Directions'}
             </button>
             <button
               type="button"
@@ -2510,25 +2802,29 @@ export default function Map3D() {
             </button>
           </div>
 
-          {/* Route Comparator Cards (Affected Arterial vs Suggested Safe Detour) */}
+          {/* Google Maps-Style Route Alternatives & Flood Rerouting Cards */}
           {routeAssessment && (
             <div className="sim-route-cards">
-              <div className="sim-advisory-box">
-                {routeAssessment.flood_avoidance_advisory}
-              </div>
-
-              {[
-                routeAssessment.primary_route,
-                routeAssessment.safe_alternate_route,
-              ].map((rt) => {
+              {(
+                routeAssessment.candidate_routes && routeAssessment.candidate_routes.length > 0
+                  ? routeAssessment.candidate_routes
+                  : [routeAssessment.primary_route, routeAssessment.safe_alternate_route]
+              ).map((rt) => {
                 const isSelected = selectedRouteId === rt.id;
                 const isRecommended = routeAssessment.recommended_route_id === rt.id;
+                const isUnknownCoverage = (rt.unknown_coverage_pct || 0) > 50;
                 return (
                   <div
                     key={rt.id}
                     onClick={() => {
                       setSelectedRouteId(rt.id);
-                      syncRerouteMapLayers(routeAssessment, rt.id, origin, destination);
+                      selectedRouteIdRef.current = rt.id;
+                      syncRerouteMapLayers(
+                        routeAssessment,
+                        rt.id,
+                        originRef.current || origin,
+                        destinationRef.current || destination
+                      );
                     }}
                     className={`sim-route-card ${isSelected ? 'selected' : ''}`}
                     role="button"
@@ -2536,33 +2832,65 @@ export default function Map3D() {
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
                         setSelectedRouteId(rt.id);
-                        syncRerouteMapLayers(routeAssessment, rt.id, origin, destination);
+                        selectedRouteIdRef.current = rt.id;
+                        syncRerouteMapLayers(
+                          routeAssessment,
+                          rt.id,
+                          originRef.current || origin,
+                          destinationRef.current || destination
+                        );
                       }
                     }}
                   >
                     <div className="sim-route-card-top">
                       <span className="sim-route-name">{rt.name}</span>
                       <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-                        {rt.has_confirmed_closure && (
-                          <span className="sim-route-status status-impassable">Closure</span>
+                        {isRecommended && (
+                          <span
+                            className="sim-route-status status-clear"
+                            style={{
+                              backgroundColor: 'rgba(48, 209, 88, 0.2)',
+                              color: '#30D158',
+                              fontWeight: 600,
+                            }}
+                          >
+                            ★ Recommended
+                          </span>
                         )}
-                        <span
-                          className={`sim-route-status status-${rt.passability.toLowerCase()}`}
-                        >
-                          {rt.passability}
-                        </span>
+                        {rt.unknown_coverage_pct > 0 ? (
+                          <span
+                            className="sim-route-status status-caution"
+                            title={`${rt.unknown_coverage_pct}% of route is unmonitored`}
+                          >
+                            {rt.unknown_coverage_pct > 50
+                              ? 'Unknown / Unverified'
+                              : `${rt.passability} (${rt.unknown_coverage_pct}% Unverified)`}
+                          </span>
+                        ) : (
+                          <span
+                            className={`sim-route-status status-${rt.passability.toLowerCase()}`}
+                          >
+                            {rt.passability}
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="sim-route-metrics">
-                      <span>{rt.duration_mins} mins</span>
+                      <span><strong>{rt.duration_mins} mins</strong></span>
                       <span>&middot;</span>
                       <span>{rt.distance_km} km</span>
                       <span>&middot;</span>
-                      <span>Peak {rt.max_water_depth_cm} cm</span>
+                      <span>
+                        {rt.unknown_coverage_pct > 50
+                          ? `Unknown (${rt.unknown_coverage_pct}% unmonitored)`
+                          : rt.unknown_coverage_pct > 0
+                          ? `Peak ${rt.max_water_depth_cm} cm (${rt.unknown_coverage_pct}% unverified)`
+                          : `Modelled Peak ${rt.max_water_depth_cm} cm`}
+                      </span>
                       {rt.flood_exposed_distance_km > 0 && (
                         <>
                           <span>&middot;</span>
-                          <span>Exp {rt.flood_exposed_distance_km} km</span>
+                          <span>Affected {rt.flood_exposed_distance_km} km</span>
                         </>
                       )}
                     </div>
@@ -2570,32 +2898,86 @@ export default function Map3D() {
                       <div className="sim-route-reason">{rt.recommendation_reason}</div>
                     )}
                     <div className="sim-route-footer">
-                      <span>{isRecommended ? 'Recommended Safe Route' : 'Arterial Corridor'}</span>
+                      <span>
+                        To: <strong>{destination.name}</strong>
+                      </span>
                       <span className="sim-route-select-pill">
-                        {isSelected ? 'Active on Map' : 'Select Route'}
+                        {isSelected ? '✓ Active on Map' : 'Click to View'}
                       </span>
                     </div>
                   </div>
                 );
               })}
-            </div>
-          )}
 
-          {/* Compact Awareness Alerts Strip */}
-          {boardAlerts.length > 0 && (
-            <div className="sim-alerts-list">
-              <div className="sim-section-caption">
-                Active Corridor Alerts ({boardAlerts.length})
-              </div>
-              {boardAlerts.slice(0, 2).map((alert) => (
-                <div key={alert.id} className="sim-alert-card">
-                  <div className="sim-alert-top">
-                    <span className="sim-alert-title">{alert.title}</span>
-                    <span className="sim-alert-depth">{alert.water_depth_cm} cm</span>
-                  </div>
-                  <div className="sim-alert-loc">{alert.location_name}</div>
+              {routeAssessment.flood_avoidance_advisory && (
+                <div
+                  style={{
+                    fontSize: '11px',
+                    lineHeight: 1.4,
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    background: 'rgba(10,132,255,0.10)',
+                    border: '1px solid rgba(10,132,255,0.25)',
+                    color: 'rgba(255,255,255,0.88)',
+                  }}
+                >
+                  {routeAssessment.flood_avoidance_advisory}
                 </div>
-              ))}
+              )}
+
+              {routeAssessment.simulation_provenance && (
+                <div
+                  style={{
+                    fontSize: '10.5px',
+                    lineHeight: 1.45,
+                    color: 'rgba(255,255,255,0.7)',
+                    padding: '6px 10px',
+                    background: 'rgba(255,255,255,0.04)',
+                    borderRadius: '8px',
+                    border: '1px solid rgba(255,255,255,0.08)',
+                  }}
+                >
+                  <div>
+                    <strong>Rainfall:</strong>{' '}
+                    {routeAssessment.simulation_provenance.rainfall_mm_hr} mm/hr ·{' '}
+                    {routeAssessment.simulation_provenance.rainfall_source === 'DEMO_SIMULATED_STORM'
+                      ? 'DEMO / SIMULATED storm'
+                      : 'Live (Open-Meteo, Bengaluru grid)'}
+                  </div>
+                  <div>
+                    <strong>Roads:</strong>{' '}
+                    {routeAssessment.simulation_provenance.routing_source === 'MAPBOX_DIRECTIONS_TRAFFIC'
+                      ? 'Real roads, live-traffic times (Mapbox Directions)'
+                      : 'Approximate corridors (live road routing unavailable)'}
+                  </div>
+                  <div>
+                    <strong>Terrain:</strong>{' '}
+                    {routeAssessment.simulation_provenance.terrain_source === 'MAPBOX_TERRAIN_DEM_V1'
+                      ? 'Mapbox Terrain-DEM v1'
+                      : 'Synthetic fallback'}
+                  </div>
+                </div>
+              )}
+
+              {/* Honest Bengaluru Dataset Coverage & Limitations Note */}
+              <div
+                style={{
+                  fontSize: '10.5px',
+                  lineHeight: 1.4,
+                  color: 'rgba(255,255,255,0.6)',
+                  padding: '8px 10px',
+                  background: 'rgba(255,255,255,0.04)',
+                  borderRadius: '8px',
+                  border: '1px solid rgba(255,255,255,0.08)',
+                }}
+              >
+                <strong>Dataset Coverage &amp; Provenance:</strong> Covers Bengaluru bounds{' '}
+                <code>77.46°E–77.74°E, 12.85°N–13.11°N</code> (398 BBMP KML flood points, 1,033
+                trunk SWD corridors, 1024&times;960 terrain grid, Open-Meteo point forecast). Flood
+                depths are <em>modelled estimates</em> (or tagged <code>DEMO / SIMULATED</code>)
+                and not live road sensor measurements. Segments outside coverage bounds are flagged{' '}
+                <code>UNVERIFIED DATA</code>.
+              </div>
             </div>
           )}
         </aside>

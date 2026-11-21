@@ -320,9 +320,27 @@ export function generateCandidateRouteGeometries(origin, destination) {
       }
 
       if (primaryCoords.length >= 2 && safeCoords && safeCoords.length >= 2) {
+        // Search for a 3rd distinct alternative via Yen's K-shortest paths
+        let tertiaryCoords = null;
+        const kPaths = roadGraph.findKShortestPaths(startSnap.nodeId, endSnap.nodeId, 4);
+        const usedPaths = new Set([primaryPath.path.join('-')]);
+        if (ridgePath) usedPaths.add(ridgePath.path.join('-'));
+        for (const p of kPaths) {
+          const pKey = p.path.join('-');
+          if (!usedPaths.has(pKey)) {
+            usedPaths.add(pKey);
+            const tCoords = roadGraph.getCoordinatesForEdgeIds(p.edgeIds, [oLon, oLat], [dLon, dLat]);
+            if (tCoords && tCoords.length >= 2) {
+              tertiaryCoords = tCoords;
+              break;
+            }
+          }
+        }
+
         return {
           primaryCoordinates: primaryCoords,
           safeCoordinates: safeCoords,
+          tertiaryCoordinates: tertiaryCoords,
           directDistanceKm: directDist,
           isRoadGraph: true,
         };
@@ -334,6 +352,7 @@ export function generateCandidateRouteGeometries(origin, destination) {
   const steps = Math.max(16, Math.min(40, Math.round(directDist * 3.5)));
   const primaryCoords = [];
   const safeCoords = [];
+  const tertiaryCoords = [];
 
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
@@ -347,11 +366,16 @@ export function generateCandidateRouteGeometries(origin, destination) {
     // Alternate safe route: arcs upward toward higher elevation ridge
     const ridgeOffset = Math.sin(t * Math.PI) * 0.018;
     safeCoords.push([currLon + ridgeOffset * 0.4, currLat + ridgeOffset]);
+
+    // Alternative 3: Southern / Arterial bypass
+    const southOffset = Math.sin(t * Math.PI) * 0.014;
+    tertiaryCoords.push([currLon - southOffset * 0.3, currLat - southOffset]);
   }
 
   return {
     primaryCoordinates: primaryCoords,
     safeCoordinates: safeCoords,
+    tertiaryCoordinates: tertiaryCoords,
     directDistanceKm: directDist,
     isRoadGraph: false,
   };

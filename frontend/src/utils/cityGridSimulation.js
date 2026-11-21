@@ -35,6 +35,19 @@ export const BUILDING_COLORS = {
 // Cached typed-array terrain & depression buffers across the 1024 × 960 grid (983,040 cells)
 let cachedTerrainBuffers = null;
 
+// Real Mapbox Terrain-DEM sampler (lng, lat) => meters. When set, the city grid is built from
+// real elevation instead of the synthetic ridge/valley model.
+let externalDemSampler = null;
+
+export function setCityDemSampler(sampler) {
+  externalDemSampler = typeof sampler === 'function' ? sampler : null;
+  cachedTerrainBuffers = null;
+}
+
+export function isCityDemActive() {
+  return externalDemSampler !== null;
+}
+
 /**
  * Builds and caches typed arrays across the 1024 × 960 (983,040-cell) Bengaluru grid:
  *  - elevations: Float32Array(983040)
@@ -163,6 +176,7 @@ export function getOrBuildElevationGrid(demSampler = null) {
   }
 
   // 3. Compute Bengaluru plateau ridge-and-valley elevation across 1024 × 960 cells
+  const realDem = externalDemSampler;
   let minElev = Infinity;
   let maxElev = -Infinity;
 
@@ -195,7 +209,7 @@ export function getOrBuildElevationGrid(demSampler = null) {
       const microRelief =
         Math.sin(lng * 140) * cosLat140 * 2.5 + Math.sin((lng + lat) * 90) * 1.8;
 
-      const elev =
+      const elevSynthetic =
         904.0 +
         demBias +
         centralRidge -
@@ -204,6 +218,14 @@ export function getOrBuildElevationGrid(demSampler = null) {
         vrishValley +
         microRelief -
         floodPull[idx];
+
+      let elev = elevSynthetic;
+      if (realDem) {
+        const e = realDem(lng, lat);
+        // Real DEM already contains the valleys; ingested flood points / drains add only a small
+        // local depression (road underpasses are finer than DEM resolution).
+        elev = Number.isFinite(e) ? e - floodPull[idx] * 0.25 : elevSynthetic;
+      }
 
       elevations[idx] = elev;
       if (elev < minElev) minElev = elev;
@@ -215,11 +237,43 @@ export function getOrBuildElevationGrid(demSampler = null) {
   const invScaledRange = 1.0 / (elevRange * 0.75);
 
   // 4. Compute depression_factor for each cell
-  for (let i = 0; i < TOTAL_GRID_CELLS; i++) {
-    depressionFactors[i] = Math.max(
-      0.0,
-      1.0 - (elevations[i] - minElev) * invScaledRange
-    );
+  if (realDem) {
+    // Real-terrain ponding potential: how far a cell sits below its ~1.5 km neighbourhood mean.
+    // Cells >= 6 m below the local mean are full sinks (1.0); flat ground keeps a small base
+    // potential (0.15); local high ground (above its surroundings) does not pond.
+    const R = 50; // cells (~1.5 km)
+    const stride = GRID_COLS + 1;
+    const integral = new Float64Array((GRID_ROWS + 1) * stride);
+    for (let r = 0; r < GRID_ROWS; r++) {
+      let rowSum = 0;
+      for (let c = 0; c < GRID_COLS; c++) {
+        rowSum += elevations[r * GRID_COLS + c];
+        integral[(r + 1) * stride + (c + 1)] = integral[r * stride + (c + 1)] + rowSum;
+      }
+    }
+    for (let r = 0; r < GRID_ROWS; r++) {
+      const r0 = Math.max(0, r - R);
+      const r1 = Math.min(GRID_ROWS - 1, r + R);
+      for (let c = 0; c < GRID_COLS; c++) {
+        const c0 = Math.max(0, c - R);
+        const c1 = Math.min(GRID_COLS - 1, c + R);
+        const area = (r1 - r0 + 1) * (c1 - c0 + 1);
+        const sum =
+          integral[(r1 + 1) * stride + (c1 + 1)] -
+          integral[r0 * stride + (c1 + 1)] -
+          integral[(r1 + 1) * stride + c0] +
+          integral[r0 * stride + c0];
+        const relief = sum / area - elevations[r * GRID_COLS + c];
+        depressionFactors[r * GRID_COLS + c] = Math.max(0.0, Math.min(1.0, 0.15 + relief / 7.0));
+      }
+    }
+  } else {
+    for (let i = 0; i < TOTAL_GRID_CELLS; i++) {
+      depressionFactors[i] = Math.max(
+        0.0,
+        1.0 - (elevations[i] - minElev) * invScaledRange
+      );
+    }
   }
 
   cachedTerrainBuffers = {
@@ -516,13 +570,13 @@ export function buildWetWaterTilesGeoJSON(
 }
 
 /**
- * Evaluates key Bengaluru hotspots against the active 1024 × 960 depthGrid
- * so route hazard checks and awareness alerts stay synchronized.
+ * Evaluates Bengaluru hotspots + all 398 ingested BBMP flood-prone KML locations
+ * against the active 1024 × 960 depthGrid so route hazard checks work city-wide.
  */
 export function evaluateHotspotsFromGrid(simResult, baseHotspots = []) {
   if (!simResult?.depthGrid) return baseHotspots;
 
-  return baseHotspots.map((hs) => {
+  const evaluated = baseHotspots.map((hs) => {
     const [lng, lat] = hs.coordinates;
     const depthM = lookupDepthAtCoord(simResult.depthGrid, lng, lat);
     const depthCm = Math.round(depthM * 100 * 10) / 10;
@@ -548,4 +602,34 @@ export function evaluateHotspotsFromGrid(simResult, baseHotspots = []) {
       is_flooded: depthM >= MODERATE_DEPTH_M,
     };
   });
+
+  // Extend evaluation across all 398 ingested BBMP KML flood locations city-wide
+  const kmlFeatures = BENGALURU_FLOOD_LOCATIONS?.features || [];
+  for (let i = 0; i < kmlFeatures.length; i++) {
+    const f = kmlFeatures[i];
+    const coords = f?.geometry?.coordinates;
+    if (!coords || coords.length < 2) continue;
+    const [lng, lat] = coords;
+    const depthM = lookupDepthAtCoord(simResult.depthGrid, lng, lat);
+    if (depthM < 0.15) continue;
+
+    const depthCm = Math.round(depthM * 100 * 10) / 10;
+    const gridSev = classifyFloodSeverity(depthM);
+    evaluated.push({
+      id: f.properties?.id || `bbmp_kml_${i}`,
+      name: f.properties?.name || `BBMP Flood Location #${i + 1}`,
+      locality: f.properties?.zone || f.properties?.ward_name || 'Bengaluru BBMP',
+      coordinates: [lng, lat],
+      elevation_m: 885.0,
+      water_depth_cm: depthCm,
+      water_depth_m: Number(depthM.toFixed(2)),
+      severity: gridSev === 'SEVERE' ? 'CRITICAL' : 'MODERATE',
+      traffic_status: gridSev === 'SEVERE' ? 'IMPASSABLE' : 'CAUTION',
+      critical_threshold_cm: 20.0,
+      radius_m: 220,
+      is_flooded: depthM >= MODERATE_DEPTH_M,
+    });
+  }
+
+  return evaluated;
 }

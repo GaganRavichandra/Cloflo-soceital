@@ -130,7 +130,10 @@ export interface RouteAssessmentResult {
   simulation_provenance?: {
     rainfall_mm_hr: number;
     clogging_pct: number;
-    source: 'SCS_CN_GRID_SIMULATION' | 'LOCAL_CACHE';
+    source: 'SCS_CN_GRID_SIMULATION' | 'LOCAL_CACHE' | 'CITY_GRID_MODEL';
     active_closures_count: number;
+    rainfall_source?: string;
+    routing_source?: string;
+    terrain_source?: string;
   };
 }

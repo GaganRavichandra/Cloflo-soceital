@@ -632,46 +632,67 @@ export function pooledCellsToGeoJSON(blockSim) {
   }
 
   const { cells, bounds, lngStep, latStep } = blockSim;
-  const halfLng = lngStep * 0.50;
-  const halfLat = latStep * 0.50;
+  const G = BLOCK_GRID_SIZE;
+  const U = 6; // each 16x16 cell is bilinearly resampled into 6x6 sub-cells (~10 m) for a smooth surface
+
+  // Dense depth lattice (row-major) from the 256 simulated cells
+  const depth = new Float32Array(G * G);
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    depth[c.row * G + c.col] = c.depth_meters || 0;
+  }
+
+  const sample = (gr, gc) => {
+    const r0 = Math.max(0, Math.min(G - 2, Math.floor(gr)));
+    const c0 = Math.max(0, Math.min(G - 2, Math.floor(gc)));
+    const fr = gr - r0;
+    const fc = gc - c0;
+    const d00 = depth[r0 * G + c0];
+    const d01 = depth[r0 * G + c0 + 1];
+    const d10 = depth[(r0 + 1) * G + c0];
+    const d11 = depth[(r0 + 1) * G + c0 + 1];
+    return d00 * (1 - fr) * (1 - fc) + d01 * (1 - fr) * fc + d10 * fr * (1 - fc) + d11 * fr * fc;
+  };
+
+  const M = (G - 1) * U;
+  const subLng = lngStep / U;
+  const subLat = latStep / U;
   const features = [];
 
-  for (let i = 0; i < cells.length; i++) {
-    const cell = cells[i];
-    if (cell.depth_meters <= 0.02) continue;
+  for (let j = 0; j < M; j++) {
+    for (let i = 0; i < M; i++) {
+      const d = sample((j + 0.5) / U, (i + 0.5) / U);
+      if (d < 0.012) continue;
 
-    // Strictly clip cell polygon edges to the 1 km × 1 km block boundary
-    const w = Math.max(bounds.minLng, cell.lng - halfLng);
-    const e = Math.min(bounds.maxLng, cell.lng + halfLng);
-    const s = Math.max(bounds.minLat, cell.lat - halfLat);
-    const n = Math.min(bounds.maxLat, cell.lat + halfLat);
+      const w = bounds.minLng + i * subLng;
+      const e = Math.min(bounds.maxLng, w + subLng);
+      const s = bounds.minLat + j * subLat;
+      const n = Math.min(bounds.maxLat, s + subLat);
 
-    // Subtle terrain-aware transparency so underlying terrain & buildings stay readable
-    const opacity = Number(Math.min(0.78, 0.40 + cell.depth_meters * 0.22).toFixed(3));
+      // Soft shoreline: opacity fades in over the first ~15 cm, then deepens with depth.
+      const feather = Math.min(1, d / 0.15);
+      const opacity = Number((feather * (0.46 + 0.36 * Math.min(1, d))).toFixed(3));
 
-    features.push({
-      type: 'Feature',
-      properties: {
-        row: cell.row,
-        col: cell.col,
-        depth_meters: cell.depth_meters,
-        elevation_m: cell.elevation_m,
-        risk_tier: cell.risk_tier,
-        opacity,
-      },
-      geometry: {
-        type: 'Polygon',
-        coordinates: [
-          [
-            [w, s],
-            [e, s],
-            [e, n],
-            [w, n],
-            [w, s],
+      features.push({
+        type: 'Feature',
+        properties: {
+          depth_meters: Number(d.toFixed(3)),
+          opacity,
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [
+            [
+              [w, s],
+              [e, s],
+              [e, n],
+              [w, n],
+              [w, s],
+            ],
           ],
-        ],
-      },
-    });
+        },
+      });
+    }
   }
 
   return {
