@@ -1,66 +1,43 @@
-<<<<<<< HEAD
-# bits2wave
-=======
-# Dark-Mode 3D Map Starter (Bengaluru)
+# Bengaluru Urban Flood Digital Twin
 
-A minimal, full-bleed dark-mode 3D map starter built with **React 18**, **Vite 5**, and **Mapbox GL JS v3** (`mapbox://styles/mapbox/dark-v11`), centered on Bengaluru (`[77.5946, 12.9716]`) with 3D terrain DEM and 3D extruded buildings.
+Browser-based 3D digital twin for exploring urban flood progression, flood-aware navigation, and rooftop rainwater harvesting potential across Bengaluru.
 
----
+## Operational Modes & Features
 
-## Screen & UI Layout
+- **Map Exploration (`IDLE`)**: Interactive Mapbox GL JS v3 (`dark-v11`) 3D map with terrain exaggeration, 3D building extrusions, LocationIQ place search (with local fallback results), View toggle (3D angled / 2D top view), Pan 360 free pan and rotate, Locate Me geolocation pin, zoom controls, and an account menu supporting Supabase Auth or Guest access.
+- **Simulate (`Simulate`)**: Click any neighborhood on the map to lock a `1 km × 1 km` (`16 × 16` DEM cell) block, adjust **Peak Storm Rainfall** (`0–300 mm/hr`) and **Storm-Drain Clogging** (`0–100%`), run the 24-hour modelled flood progression (`0h–24h` playback timeline), inspect 3-tier building risk colouring on loaded map buildings, and review concise impact metrics (`Flooded area`, `Max depth`, `Buildings exposed`, `Roads affected`, `Jump to peak`) in the Block Analysis card.
+- **Reroute (`Reroute`)**: Flood-aware `Flood Directions` planner using Mapbox Directions (`driving-traffic`), vehicle clearance profiles (`Car`, `SUV`, `Two-Wheeler`, `Emergency`), vehicle-based travel time adjustments, flood-exposure route cards with nearby essential services, Variable Message Sign (VMS) Billboard modal on affected routes, and built-in simulated demo corridors (`Demo 1` and `Demo 2`).
+- **Harvest (`Harvest`)**: Area-Specific Rainwater Harvesting Engine for a selected block. Counts building rooftops from loaded vector tiles (or falls back to assumed coverage when no footprints are loaded), initializes rainfall from Open-Meteo (`Live` precipitation with `Manual` override, `Reset to live`, and a `50 mm` fallback when live weather is unavailable), and calculates modelled runoff, tank sizing, and yield by rooftop material (`RCC Concrete`, `Metal Sheet`, `Paved Terrace`).
 
-- **Full-Bleed Dark-Mode 3D Map (`100vw x 100vh`):** Uses `#1C1C1E` / `#2C2C2E` surfaces with `#0A84FF` accents.
-- **Single Top-Left View Toggle (`top: 16px, left: 16px`):** Smoothly transitions (`map.easeTo`) between:
-  1. **Angled 3D View (`3D View · 55°`):** Centered on Bengaluru (`[77.5946, 12.9716]`, `zoom: 14.5`, `pitch: 55`, `bearing: -15`) with 3D terrain DEM and 3D building extrusions enabled.
-  2. **Top-Down 3D View (`Top View · 0°`):** Overhead view (`pitch: 0`, `bearing: 0`, `zoom: 14.5`) looking straight down while keeping the dark-mode map and 3D layers intact.
+## Tech Stack
 
----
+- **Frontend (`frontend/`)**: React 18, Vite 5, Mapbox GL JS v3, Lucide React icons, `@supabase/supabase-js`, Vitest (`vitest`).
+- **Backend (`backend/`)**: Supabase Postgres/PostGIS migrations and Edge Functions.
 
-## Project Structure
+## Setup & Commands
 
-```text
-frontend/
-├── .env
-├── .env.example
-├── package.json
-├── index.html
-└── src/
-    ├── main.jsx
-    ├── App.jsx
-    ├── index.css
-    ├── config/
-    │   └── apis.js
-    └── components/
-        └── Map3D.jsx
-```
+1. Copy `frontend/.env.example` to `frontend/.env` and fill in your public client keys:
 
----
+   | Variable | Purpose |
+   | --- | --- |
+   | `VITE_MAPBOX_TOKEN` | Mapbox GL JS public access token (renders a 3D canvas preview fallback if unset) |
+   | `VITE_LOCATIONIQ_TOKEN` | LocationIQ token for place search & reverse geocoding (uses built-in locations fallback if unset) |
+   | `VITE_OPEN_METEO_URL` | Open-Meteo forecast endpoint (`https://api.open-meteo.com/v1/forecast`) |
+   | `VITE_BHUVAN_WMS_URL` | ISRO Bhuvan WMS endpoint |
+   | `VITE_SUPABASE_URL` | Supabase project URL for sign-in / sign-up |
+   | `VITE_SUPABASE_ANON_KEY` | Supabase public anon key (or `VITE_SUPABASE_PUBLISHABLE_KEY`; Guest mode remains available without it — never expose `service_role` in `frontend/.env`) |
 
-## Quickstart
+2. Install dependencies, run tests, and build from the repository root:
 
 ```bash
-cd frontend
-npm install
-npm run dev
+npm --prefix frontend install
+npm --prefix frontend run dev
+npm --prefix frontend test -- --run
+npm --prefix frontend run build
 ```
 
-Open `http://localhost:5173` in your browser.
+## Modelled Data & Caveats
 
----
-
-## API Configuration & Security Notes (`src/config/apis.js`)
-
-1. **Mapbox GL JS (`VITE_MAPBOX_TOKEN`):**
-   - Configured in `frontend/.env`. Uses `mapbox://styles/mapbox/dark-v11`, 3D terrain DEM (`mapbox://mapbox.mapbox-terrain-dem-v1` / `mapbox://mapbox-terrain-dem-v1`), and 3D building extrusions.
-   - If `VITE_MAPBOX_TOKEN` is empty, an interactive 3D dark-mode preview canvas renders automatically with a non-crashing fallback notice.
-2. **LocationIQ (`VITE_LOCATIONIQ_TOKEN`):**
-   - Configured in `frontend/.env` and wired in `src/config/apis.js` (`searchLocationIQ`, `reverseGeocodeLocationIQ`).
-   - **Security Note:** Always keep `.env` in `.gitignore` and restrict your LocationIQ token by allowed HTTP referrers in the LocationIQ dashboard.
-3. **Open-Meteo (`VITE_OPEN_METEO_URL`):**
-   - Ready-to-use client helper (`fetchOpenMeteoForecast`) using `https://api.open-meteo.com/v1/forecast` (no API key required).
-4. **OpenWeather (`OPENWEATHER_API_KEY` / `VITE_OPENWEATHER_API_KEY`):**
-   - Placeholder config and helper (`fetchOpenWeatherCurrent`) in `src/config/apis.js`.
-   - **Security Note:** Keep secret API keys server-side (e.g., in backend Edge/Serverless functions) when deploying to production.
-5. **ISRO Bhuvan (`VITE_BHUVAN_WMS_URL`):**
-   - WMS tile URL helper (`buildBhuvanWmsTileUrl`) pointing to `https://bhuvan-vec1.nrsc.gov.in/bhuvan/wms` for future layer toggles.
->>>>>>> ac4f64e (Initial commit-bits2wave)
+- Simulated water depths, 24-hour flood curves, drain clogging impact, and rainwater harvesting yield/tank outputs are **modelled estimates**, not physical sensor measurements.
+- Building counts in `Simulate` and `Harvest` reflect vector building features present in currently loaded Mapbox tiles (`HARVEST_QUERY_ZOOM = 15.8` in Harvest mode).
+- `Demo 1` and `Demo 2` in `Reroute` display bundled `DEMO / SIMULATED` route scenarios rather than live routing calls.

@@ -44,6 +44,16 @@ export const CAMERA_VIEWS = {
   },
 };
 
+export const SEARCH_RESULT_ZOOM = 16;
+export const SEARCH_DEBOUNCE_MS = 250;
+export const CONTROL_STACK_ZOOM_IDLE_MS = 1800;
+
+// Geolocation ("Locate Me") refinement & accuracy thresholds (adjustable assumptions)
+export const LOCATE_TIMEOUT_MS = 10000;
+export const LOCATE_REFINE_WINDOW_MS = 10000;
+export const LOCATE_TARGET_ACCURACY_M = 50;
+export const LOCATE_APPROXIMATE_THRESHOLD_M = 500;
+
 export function hasValidMapboxToken(token = MAPBOX_TOKEN) {
   return Boolean(
     token &&

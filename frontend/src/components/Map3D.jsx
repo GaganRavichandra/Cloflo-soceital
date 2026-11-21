@@ -6,22 +6,25 @@ import {
   Truck,
   Bike,
   Siren,
-  LocateFixed,
-  Loader2,
   Radio,
   ArrowUpDown,
   MapPin,
-  Layers,
-  RotateCw,
+  Droplets,
   X,
 } from 'lucide-react';
 import {
   MAPBOX_CONFIG,
   CAMERA_VIEWS,
+  SEARCH_RESULT_ZOOM,
+  LOCATE_TIMEOUT_MS,
+  LOCATE_REFINE_WINDOW_MS,
+  LOCATE_TARGET_ACCURACY_M,
+  LOCATE_APPROXIMATE_THRESHOLD_M,
   hasValidMapboxToken,
   fetchOpenMeteoForecast,
   reverseGeocodeLocationIQ,
 } from '../config/apis';
+import { BENGALURU_BOUNDS } from '../config/insightsConfig';
 import { BENGALURU_HOTSPOTS } from '../config/bengaluruHotspots';
 import { BENGALURU_FLOOD_LOCATIONS } from '../data/bengaluruFloodLocations';
 import { getStormDrainsByHierarchy } from '../data/bengaluruStormDrains';
@@ -65,6 +68,24 @@ import {
   setCityDemSampler,
   isCityDemActive,
 } from '../utils/cityGridSimulation';
+import BlockAnalysisCard from './simulation/BlockAnalysisCard';
+import HarvestPanel from './harvest/HarvestPanel';
+import MapControlStack from './map/MapControlStack';
+import MapSearchBar from './map/MapSearchBar';
+import {
+  HARVEST_QUERY_ZOOM,
+  RWH_DEFAULT_PRECIP_MM,
+  RWH_DEFAULT_FALLBACK_COVERAGE_PCT,
+} from '../config/rwhEngineConfig';
+import { computeBlockAreaMetrics } from '../utils/insights/geometry';
+import { aggregateBlockFootprints } from '../utils/insights/rwhEngine';
+import {
+  registerIntegratedAnalysisLayers,
+  clearIntegratedAnalysisLayers,
+  setAnalysisSourceData,
+} from '../utils/insights/insightsMapLayers';
+import { resolveRunTargetHour, queryBlockBuildingFeatures } from '../utils/insights/blockAnalysis';
+import { fetchLiveRainfallSnapshot, getRainfallAtPoint } from '../utils/insights/sharedHelpers';
 
 const EMPTY_FC = { type: 'FeatureCollection', features: [] };
 
@@ -89,6 +110,430 @@ const PRESET_CORRIDORS = [
     destination: { name: 'Marathahalli Bridge', coordinates: [77.7011, 12.9562] },
   },
 ];
+
+export function createRedMapPinElement(ariaLabel = 'Pinned location', doc = typeof document !== 'undefined' ? document : null) {
+  if (!doc) return null;
+  const el = doc.createElement('div');
+  el.className = 'user-location-pin-root';
+  el.setAttribute('aria-label', ariaLabel);
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const svg = doc.createElementNS(svgNS, 'svg');
+  svg.setAttribute('class', 'user-location-pin-svg');
+  svg.setAttribute('width', '30');
+  svg.setAttribute('height', '40');
+  svg.setAttribute('viewBox', '0 0 30 40');
+  svg.setAttribute('aria-hidden', 'true');
+  const pinPath = doc.createElementNS(svgNS, 'path');
+  pinPath.setAttribute(
+    'd',
+    'M15 1.5C7.82 1.5 2 7.32 2 14.5C2 23.65 15 39.3 15 39.3C15 39.3 28 23.65 28 14.5C28 7.32 22.18 1.5 15 1.5Z'
+  );
+  pinPath.setAttribute('fill', '#EA4335');
+  pinPath.setAttribute('stroke', '#B31412');
+  pinPath.setAttribute('stroke-width', '1.25');
+  pinPath.setAttribute('stroke-linejoin', 'round');
+  const pinHole = doc.createElementNS(svgNS, 'circle');
+  pinHole.setAttribute('cx', '15');
+  pinHole.setAttribute('cy', '14.5');
+  pinHole.setAttribute('r', '5.2');
+  pinHole.setAttribute('fill', '#FFFFFF');
+  svg.appendChild(pinPath);
+  svg.appendChild(pinHole);
+  el.appendChild(svg);
+  return el;
+}
+
+export function placeSearchMarkerOnMap({
+  map,
+  markerRef,
+  place,
+  zoom = SEARCH_RESULT_ZOOM,
+  MarkerClass = mapboxgl.Marker,
+  doc = typeof document !== 'undefined' ? document : null,
+}) {
+  const coords = place?.coordinates;
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  const [lng, lat] = coords;
+
+  if (map && typeof MarkerClass === 'function') {
+    if (!markerRef.current) {
+      const el = createRedMapPinElement(place.name || 'Search result', doc);
+      markerRef.current = new MarkerClass({
+        element: el || undefined,
+        anchor: 'bottom',
+        pitchAlignment: 'viewport',
+        rotationAlignment: 'viewport',
+      })
+        .setLngLat([lng, lat])
+        .addTo(map);
+    } else {
+      markerRef.current.setLngLat([lng, lat]);
+    }
+  }
+
+  if (map && typeof map.flyTo === 'function') {
+    map.flyTo({
+      center: [lng, lat],
+      zoom: typeof map.getZoom === 'function' ? Math.max(map.getZoom(), zoom) : zoom,
+      duration: 900,
+      essential: true,
+    });
+  }
+
+  return markerRef.current;
+}
+
+export function resolveDirectionsEndpoints({ place, userLocationCoords = null, markerLngLat = null }) {
+  if (!place?.coordinates || place.coordinates.length < 2) return null;
+  const destination = {
+    name: place.name || 'Selected Destination',
+    coordinates: place.coordinates,
+  };
+  const origin = userLocationCoords?.coordinates
+    ? userLocationCoords
+    : markerLngLat && typeof markerLngLat.lng === 'number' && typeof markerLngLat.lat === 'number'
+      ? { name: 'Your Location', coordinates: [markerLngLat.lng, markerLngLat.lat] }
+      : null;
+  return { origin, destination };
+}
+
+export function clearSearchMarker(markerRef) {
+  if (markerRef?.current) {
+    markerRef.current.remove?.();
+    markerRef.current = null;
+  }
+}
+
+export function isWithinBengaluruBounds(lng, lat, bounds = BENGALURU_BOUNDS) {
+  if (typeof lng !== 'number' || typeof lat !== 'number') return false;
+  return (
+    lng >= bounds.minLng &&
+    lng <= bounds.maxLng &&
+    lat >= bounds.minLat &&
+    lat <= bounds.maxLat
+  );
+}
+
+export function formatLocateAccuracyText(accuracyM) {
+  if (typeof accuracyM !== 'number' || !Number.isFinite(accuracyM) || accuracyM < 0) {
+    return null;
+  }
+  return `Accuracy about ${Math.round(accuracyM)} m`;
+}
+
+export function buildLocateNoticeMessage({
+  isOutsideBengaluru = false,
+  accuracyM = null,
+  geocodeFailed = false,
+  lat = null,
+  lng = null,
+  approxThresholdM = LOCATE_APPROXIMATE_THRESHOLD_M,
+}) {
+  const parts = [];
+  if (isOutsideBengaluru) {
+    parts.push('Your location is outside the Bengaluru supported area (77.46°E–77.74°E, 12.85°N–13.11°N).');
+  }
+  if (
+    typeof accuracyM === 'number' &&
+    Number.isFinite(accuracyM) &&
+    accuracyM > approxThresholdM
+  ) {
+    parts.push(
+      'Location is approximate. Browsers on laptops often estimate position from Wi-Fi or IP. Use a phone with GPS for a precise pin.'
+    );
+  }
+  if (geocodeFailed && typeof lat === 'number' && typeof lng === 'number') {
+    parts.push(`Pinned ${lat.toFixed(4)}°N, ${lng.toFixed(4)}°E — LocationIQ address lookup failed.`);
+  }
+  return parts.length > 0 ? parts.join(' ') : null;
+}
+
+export function stopLocateMeWatch(activeWatchRef, geolocation) {
+  if (!activeWatchRef?.current) return;
+  const state = activeWatchRef.current;
+  if (state.watchId !== null && state.watchId !== undefined) {
+    geolocation?.clearWatch?.(state.watchId);
+    state.watchId = null;
+  }
+  if (state.timerId !== null && state.timerId !== undefined) {
+    clearTimeout(state.timerId);
+    state.timerId = null;
+  }
+  state.sessionId = (state.sessionId || 0) + 1;
+}
+
+export function startLocateMeSession({
+  geolocation = typeof navigator !== 'undefined' ? navigator.geolocation : null,
+  isSecureContext = typeof window !== 'undefined' ? window.isSecureContext : true,
+  map,
+  useFallback = false,
+  markerRef,
+  popupRef,
+  coordsRef,
+  activeWatchRef,
+  MarkerClass = mapboxgl.Marker,
+  PopupClass = mapboxgl.Popup,
+  reverseGeocodeFn = reverseGeocodeLocationIQ,
+  buildPopupNode,
+  setIsLocating,
+  setLocateNotice,
+  doc = typeof document !== 'undefined' ? document : null,
+  timeoutMs = LOCATE_TIMEOUT_MS,
+  refineWindowMs = LOCATE_REFINE_WINDOW_MS,
+  targetAccuracyM = LOCATE_TARGET_ACCURACY_M,
+  approxThresholdM = LOCATE_APPROXIMATE_THRESHOLD_M,
+}) {
+  if (!activeWatchRef.current) {
+    activeWatchRef.current = { watchId: null, timerId: null, sessionId: 0 };
+  }
+  stopLocateMeWatch(activeWatchRef, geolocation);
+  const sessionId = activeWatchRef.current.sessionId;
+
+  if (isSecureContext === false) {
+    setIsLocating(false);
+    setLocateNotice('Location requires a secure connection (HTTPS or localhost).');
+    return;
+  }
+
+  if (!geolocation || typeof geolocation.getCurrentPosition !== 'function') {
+    setIsLocating(false);
+    setLocateNotice('Browser geolocation is unavailable.');
+    return;
+  }
+
+  setLocateNotice(null);
+  setIsLocating(true);
+
+  let bestAccuracy = Infinity;
+  let latestLng = null;
+  let latestLat = null;
+  let latestAcc = null;
+  let latestAddress = 'Looking up address…';
+  let geocodeFailed = false;
+  let isRefining = true;
+  let fixSeq = 0;
+
+  const geoOptions = {
+    enableHighAccuracy: true,
+    maximumAge: 0,
+    timeout: timeoutMs,
+  };
+
+  const syncNotice = (includeApprox) => {
+    if (latestLng === null || latestLat === null) return;
+    setLocateNotice(
+      buildLocateNoticeMessage({
+        isOutsideBengaluru: !isWithinBengaluruBounds(latestLng, latestLat),
+        accuracyM: includeApprox ? latestAcc : null,
+        geocodeFailed,
+        lat: latestLat,
+        lng: latestLng,
+        approxThresholdM,
+      })
+    );
+  };
+
+  const finishRefinement = () => {
+    if (activeWatchRef.current.sessionId !== sessionId) return;
+    const state = activeWatchRef.current;
+    if (state.watchId !== null && state.watchId !== undefined) {
+      geolocation.clearWatch?.(state.watchId);
+      state.watchId = null;
+    }
+    if (state.timerId !== null && state.timerId !== undefined) {
+      clearTimeout(state.timerId);
+      state.timerId = null;
+    }
+    if (isRefining) {
+      isRefining = false;
+      setIsLocating(false);
+      syncNotice(true);
+    }
+  };
+
+  const applyFix = (pos, { isFirstFix }) => {
+    if (activeWatchRef.current.sessionId !== sessionId) return;
+    const rawLng = pos?.coords?.longitude;
+    const rawLat = pos?.coords?.latitude;
+    if (
+      typeof rawLng !== 'number' ||
+      typeof rawLat !== 'number' ||
+      !Number.isFinite(rawLng) ||
+      !Number.isFinite(rawLat)
+    ) {
+      return;
+    }
+
+    const rawAcc =
+      typeof pos.coords.accuracy === 'number' && Number.isFinite(pos.coords.accuracy)
+        ? pos.coords.accuracy
+        : null;
+
+    fixSeq += 1;
+    const currentFixSeq = fixSeq;
+    latestLng = rawLng;
+    latestLat = rawLat;
+    latestAcc = rawAcc;
+    geocodeFailed = false;
+    latestAddress = 'Looking up address…';
+
+    coordsRef.current = {
+      name: !isFirstFix && coordsRef.current?.name ? coordsRef.current.name : 'Your Location',
+      coordinates: [rawLng, rawLat],
+    };
+
+    if (map && !useFallback) {
+      if (!popupRef.current && typeof PopupClass === 'function') {
+        popupRef.current = new PopupClass({
+          offset: [0, -40],
+          closeButton: true,
+          closeOnClick: false,
+        });
+      }
+      if (popupRef.current && buildPopupNode) {
+        popupRef.current.setDOMContent(
+          buildPopupNode(latestAddress, rawLng, rawLat, latestAcc)
+        );
+      }
+
+      if (!markerRef.current && typeof MarkerClass === 'function') {
+        const el = createRedMapPinElement('Your location', doc);
+        markerRef.current = new MarkerClass({
+          element: el || undefined,
+          anchor: 'bottom',
+          pitchAlignment: 'viewport',
+          rotationAlignment: 'viewport',
+        })
+          .setLngLat([rawLng, rawLat]);
+        if (popupRef.current) {
+          markerRef.current.setPopup(popupRef.current);
+        }
+        markerRef.current.addTo(map);
+      } else if (markerRef.current) {
+        markerRef.current.setLngLat([rawLng, rawLat]);
+        if (popupRef.current && !markerRef.current.getPopup?.()) {
+          markerRef.current.setPopup(popupRef.current);
+        }
+      }
+
+      if (popupRef.current && !popupRef.current.isOpen?.()) {
+        markerRef.current?.togglePopup?.();
+      }
+
+      if (typeof map.flyTo === 'function') {
+        const currentZoom = typeof map.getZoom === 'function' ? map.getZoom() : 15.5;
+        if (isFirstFix) {
+          map.flyTo({
+            center: [rawLng, rawLat],
+            zoom: Math.max(currentZoom, 15.5),
+            duration: 1000,
+            essential: true,
+          });
+        } else {
+          const bounds = typeof map.getBounds === 'function' ? map.getBounds() : null;
+          if (bounds && typeof bounds.contains === 'function' && !bounds.contains([rawLng, rawLat])) {
+            map.flyTo({
+              center: [rawLng, rawLat],
+              zoom: Math.max(currentZoom, 15.5),
+              duration: 1000,
+              essential: true,
+            });
+          }
+        }
+      }
+    }
+
+    syncNotice(!isRefining);
+
+    Promise.resolve(reverseGeocodeFn(rawLng, rawLat))
+      .then((rev) => {
+        if (activeWatchRef.current.sessionId !== sessionId || currentFixSeq !== fixSeq) return;
+        const readable = rev?.display_name || 'Current Location';
+        latestAddress = readable;
+        geocodeFailed = false;
+        if (coordsRef.current) {
+          coordsRef.current.name = readable.split(',')[0] || readable;
+        }
+        if (popupRef.current && buildPopupNode) {
+          popupRef.current.setDOMContent(
+            buildPopupNode(readable, rawLng, rawLat, rawAcc)
+          );
+        }
+        syncNotice(!isRefining);
+      })
+      .catch(() => {
+        if (activeWatchRef.current.sessionId !== sessionId || currentFixSeq !== fixSeq) return;
+        geocodeFailed = true;
+        if (popupRef.current && buildPopupNode) {
+          popupRef.current.setDOMContent(
+            buildPopupNode('Pinned Location (Address lookup unavailable)', rawLng, rawLat, rawAcc)
+          );
+        }
+        syncNotice(!isRefining);
+      });
+  };
+
+  geolocation.getCurrentPosition(
+    (pos) => {
+      if (activeWatchRef.current.sessionId !== sessionId) return;
+      const firstAcc =
+        typeof pos?.coords?.accuracy === 'number' && Number.isFinite(pos.coords.accuracy)
+          ? pos.coords.accuracy
+          : null;
+      if (firstAcc !== null) {
+        bestAccuracy = firstAcc;
+      }
+
+      applyFix(pos, { isFirstFix: true });
+
+      if (
+        (firstAcc !== null && firstAcc <= targetAccuracyM) ||
+        typeof geolocation.watchPosition !== 'function'
+      ) {
+        finishRefinement();
+        return;
+      }
+
+      activeWatchRef.current.timerId = setTimeout(finishRefinement, refineWindowMs);
+      activeWatchRef.current.watchId = geolocation.watchPosition(
+        (watchPos) => {
+          if (activeWatchRef.current.sessionId !== sessionId) return;
+          const nextAcc =
+            typeof watchPos?.coords?.accuracy === 'number' &&
+            Number.isFinite(watchPos.coords.accuracy)
+              ? watchPos.coords.accuracy
+              : null;
+          if (nextAcc !== null && nextAcc < bestAccuracy) {
+            bestAccuracy = nextAcc;
+            applyFix(watchPos, { isFirstFix: false });
+            if (nextAcc <= targetAccuracyM) {
+              finishRefinement();
+            }
+          }
+        },
+        () => {
+          if (activeWatchRef.current.sessionId !== sessionId) return;
+          finishRefinement();
+        },
+        geoOptions
+      );
+    },
+    (err) => {
+      if (activeWatchRef.current.sessionId !== sessionId) return;
+      isRefining = false;
+      stopLocateMeWatch(activeWatchRef, geolocation);
+      setIsLocating(false);
+      if (err?.code === 1) {
+        setLocateNotice('Location permission denied. Enable browser location access.');
+      } else if (err?.code === 3) {
+        setLocateNotice('Location request timed out. Please try again.');
+      } else {
+        setLocateNotice('Current location is unavailable.');
+      }
+    },
+    geoOptions
+  );
+}
 
 const VEHICLE_UI_OPTIONS = [
   { id: 'STANDARD_CAR', shortLabel: 'Standard Car', Icon: Car },
@@ -211,6 +656,7 @@ export function clearModeLayers(map) {
       map.setLayoutProperty(layerId, 'visibility', 'none');
     }
   }
+  clearIntegratedAnalysisLayers(map);
 }
 
 export default function Map3D() {
@@ -254,6 +700,12 @@ export default function Map3D() {
   const [locateNotice, setLocateNotice] = useState(null);
   const userLocationMarkerRef = useRef(null);
   const userLocationPopupRef = useRef(null);
+  const userLocationCoordsRef = useRef(null);
+  const locateWatchRef = useRef({ watchId: null, timerId: null, sessionId: 0 });
+
+  // Top-left Search pin marker & selected place card (independent of Locate Me pin)
+  const searchMarkerRef = useRef(null);
+  const [selectedSearchPlace, setSelectedSearchPlace] = useState(null);
 
   // REROUTE Mode (City-Wide Bengaluru Flood Assessment & Corridor Rerouting) State
   const [origin, setOrigin] = useState(PRESET_CORRIDORS[0].origin);
@@ -312,6 +764,185 @@ export default function Map3D() {
   });
   const hourlyForecastRef = useRef(null);
   const [boardAlerts, setBoardAlerts] = useState([]);
+
+  // SIMULATE Block Analysis map layer callbacks
+  const handleBlockAffectedRoadsChange = useCallback((fc) => {
+    setAnalysisSourceData(mapRef.current, 'sim-affected-roads-source', fc);
+  }, []);
+
+  const handleBlockCatchmentOverlayChange = useCallback((fc) => {
+    setAnalysisSourceData(mapRef.current, 'sim-catchment-source', fc);
+  }, []);
+
+  const handleBlockHotspotSelect = useCallback((hp) => {
+    const fc = hp
+      ? {
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              properties: {},
+              geometry: { type: 'Point', coordinates: [hp.lng, hp.lat] },
+            },
+          ],
+        }
+      : EMPTY_FC;
+    setAnalysisSourceData(mapRef.current, 'sim-hotspot-point-source', fc);
+  }, []);
+
+  // HARVEST Mode State (Area-Specific Rainwater Harvesting Engine)
+  const harvestRequestIdRef = useRef(0);
+  const harvestBoundsRef = useRef(null);
+  const harvestGeoCacheRef = useRef(new Map());
+  const [harvestBounds, setHarvestBounds] = useState(null);
+  const [harvestLoading, setHarvestLoading] = useState(false);
+  const [harvestAreaName, setHarvestAreaName] = useState('Selected block');
+  const [harvestFootprintInfo, setHarvestFootprintInfo] = useState({
+    buildingCount: 0,
+    totalRoofAreaSqM: 0,
+  });
+  const [harvestRoofAreaSqM, setHarvestRoofAreaSqM] = useState(0);
+  const [harvestIsManualOverride, setHarvestIsManualOverride] = useState(false);
+  const [harvestPrecipMm, setHarvestPrecipMm] = useState(RWH_DEFAULT_PRECIP_MM);
+  const [harvestPrecipLoading, setHarvestPrecipLoading] = useState(false);
+  const [harvestLivePrecip, setHarvestLivePrecip] = useState(null);
+  const [harvestPrecipUnavailable, setHarvestPrecipUnavailable] = useState(false);
+  const [harvestPrecipIsManual, setHarvestPrecipIsManual] = useState(false);
+  const [harvestMaterialId, setHarvestMaterialId] = useState('rcc');
+
+  const selectHarvestBlock = useCallback(async (lng, lat) => {
+    if (activeModeRef.current !== 'HARVEST') return;
+    const requestId = ++harvestRequestIdRef.current;
+    const map = mapRef.current;
+    const newBounds = computeBlockBounds(lng, lat);
+    const blockMetrics = computeBlockAreaMetrics(newBounds, 16);
+
+    setHarvestBounds(newBounds);
+    harvestBoundsRef.current = newBounds;
+    setHarvestLoading(true);
+    setHarvestIsManualOverride(false);
+    setHarvestPrecipLoading(true);
+    setHarvestPrecipUnavailable(false);
+    setHarvestPrecipIsManual(false);
+    setHarvestLivePrecip(null);
+    setHarvestFootprintInfo({ buildingCount: 0, totalRoofAreaSqM: 0 });
+    setHarvestRoofAreaSqM(
+      Math.round((blockMetrics.areaSqM * RWH_DEFAULT_FALLBACK_COVERAGE_PCT) / 100)
+    );
+
+    const liveRainPromise = fetchLiveRainfallSnapshot();
+
+    if (map) {
+      const boundarySrc = map.getSource('block-boundary-source');
+      if (boundarySrc && typeof boundarySrc.setData === 'function') {
+        boundarySrc.setData(buildBlockBoundaryGeoJSON(newBounds));
+      }
+      const spotlightSrc = map.getSource('block-spotlight-source');
+      if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
+        spotlightSrc.setData(EMPTY_FC);
+      }
+      setAnalysisSourceData(map, 'harvest-footprints-source', EMPTY_FC);
+
+      map.flyTo({
+        center: newBounds.center,
+        zoom: Math.max(map.getZoom(), HARVEST_QUERY_ZOOM),
+        duration: 650,
+        essential: true,
+      });
+
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          map.off('idle', finish);
+          resolve();
+        };
+        map.once('idle', finish);
+        setTimeout(finish, 2600);
+      });
+    }
+
+    if (requestId !== harvestRequestIdRef.current || activeModeRef.current !== 'HARVEST') {
+      return;
+    }
+
+    const rawFeatures = queryBlockBuildingFeatures(map);
+
+    const agg = aggregateBlockFootprints(rawFeatures, newBounds);
+    setHarvestFootprintInfo({
+      buildingCount: agg.buildingCount,
+      totalRoofAreaSqM: agg.totalRoofAreaSqM,
+    });
+    if (agg.buildingCount > 0) {
+      setHarvestRoofAreaSqM(agg.totalRoofAreaSqM);
+    } else {
+      setHarvestRoofAreaSqM(
+        Math.round((blockMetrics.areaSqM * RWH_DEFAULT_FALLBACK_COVERAGE_PCT) / 100)
+      );
+    }
+
+    if (map) {
+      setAnalysisSourceData(map, 'harvest-footprints-source', {
+        type: 'FeatureCollection',
+        features: agg.countedFeatures,
+      });
+    }
+    setHarvestLoading(false);
+
+    const rainSnap = await liveRainPromise;
+    if (requestId !== harvestRequestIdRef.current || activeModeRef.current !== 'HARVEST') {
+      return;
+    }
+    const pointRain = getRainfallAtPoint(rainSnap, lng, lat);
+    if (pointRain.valueMmHr !== null && Number.isFinite(pointRain.valueMmHr)) {
+      const liveMm = Number(pointRain.valueMmHr.toFixed(1));
+      setHarvestLivePrecip({
+        valueMm: liveMm,
+        fetchedAt: pointRain.fetchedAt,
+        source: pointRain.source,
+      });
+      setHarvestPrecipMm(liveMm);
+      setHarvestPrecipIsManual(false);
+      setHarvestPrecipUnavailable(false);
+    } else {
+      setHarvestLivePrecip(null);
+      setHarvestPrecipMm(RWH_DEFAULT_PRECIP_MM);
+      setHarvestPrecipIsManual(true);
+      setHarvestPrecipUnavailable(true);
+    }
+    setHarvestPrecipLoading(false);
+
+    // Cached reverse geocode for subtitle ("Dynamic catchment model for <area>")
+    const geoKey = `${lng.toFixed(3)},${lat.toFixed(3)}`;
+    if (harvestGeoCacheRef.current.has(geoKey)) {
+      setHarvestAreaName(harvestGeoCacheRef.current.get(geoKey));
+    } else {
+      setHarvestAreaName('Selected block');
+      try {
+        const rev = await reverseGeocodeLocationIQ(lng, lat);
+        if (requestId !== harvestRequestIdRef.current || activeModeRef.current !== 'HARVEST') {
+          return;
+        }
+        const label =
+          rev?.address?.suburb ||
+          rev?.address?.neighbourhood ||
+          rev?.address?.city_district ||
+          rev?.display_name?.split(',')[0]?.trim() ||
+          'Selected block';
+        harvestGeoCacheRef.current.set(geoKey, label);
+        setHarvestAreaName(label);
+      } catch {
+        harvestGeoCacheRef.current.set(geoKey, 'Selected block');
+        if (requestId === harvestRequestIdRef.current && activeModeRef.current === 'HARVEST') {
+          setHarvestAreaName('Selected block');
+        }
+      }
+    }
+  }, []);
+
+  const selectHarvestBlockRef = useRef(selectHarvestBlock);
+  selectHarvestBlockRef.current = selectHarvestBlock;
 
   // Dynamic Island Billboard Alert state derived from active assessment & weather
   const billboardAlertData = useMemo(() => {
@@ -491,30 +1122,7 @@ export default function Map3D() {
       } catch {}
     }
 
-    // Extract buildings: query both rendered features from available building layers
-    // and composite source features so we do not miss unrendered, pitched, or partially loaded tiles
-    const queryLayers = [];
-    if (map.getLayer('3d-buildings')) queryLayers.push('3d-buildings');
-    if (map.getLayer('building')) queryLayers.push('building');
-
-    let rawFeatures = [];
-    if (queryLayers.length > 0) {
-      try {
-        const rendered = map.queryRenderedFeatures({ layers: queryLayers });
-        if (Array.isArray(rendered)) {
-          rawFeatures = rawFeatures.concat(rendered);
-        }
-      } catch {}
-    }
-
-    if (map.getSource('composite') && typeof map.querySourceFeatures === 'function') {
-      try {
-        const srcFeatures = map.querySourceFeatures('composite', { sourceLayer: 'building' });
-        if (Array.isArray(srcFeatures)) {
-          rawFeatures = rawFeatures.concat(srcFeatures);
-        }
-      } catch {}
-    }
+    const rawFeatures = queryBlockBuildingFeatures(map);
 
     const coloredFeatures = [];
     const seenKeys = new Set();
@@ -683,14 +1291,15 @@ export default function Map3D() {
         return;
       }
 
+      const resolvedHour = resolveRunTargetHour(series, targetHour);
       block24hSeriesRef.current = series;
       setBlock24hSeries(series);
-      setCurrentHour(targetHour);
-      currentHourRef.current = targetHour;
+      setCurrentHour(resolvedHour);
+      currentHourRef.current = resolvedHour;
       setIsSimulatingBlock(false);
 
-      // 3. Render the target hour state onto the 16 × 16 block
-      applyBlockHourToMap(series, targetHour);
+      // 3. Render the resolved hour state onto the 16 × 16 block
+      applyBlockHourToMap(series, resolvedHour);
 
       if (shouldFlyToBlock) {
         setTimeout(() => {
@@ -964,7 +1573,13 @@ export default function Map3D() {
       customDest = destination,
       demoScenarioIdOverride = activeDemoScenarioIdRef.current
     ) => {
-      if (activeModeRef.current !== 'REROUTE') return;
+      if (
+        activeModeRef.current !== 'REROUTE' ||
+        !customOrigin?.coordinates ||
+        !customDest?.coordinates
+      ) {
+        return;
+      }
 
       const requestId = ++rerouteRequestIdRef.current;
       const isStale = () =>
@@ -1103,9 +1718,23 @@ export default function Map3D() {
   // ============================================================================
   // Mode Transition Handlers (Strict Two-Mode State Machine: IDLE | SIMULATE | REROUTE)
   // ============================================================================
+  const resetHarvestState = useCallback(() => {
+    harvestBoundsRef.current = null;
+    setHarvestBounds(null);
+    setHarvestLoading(false);
+    setHarvestIsManualOverride(false);
+    setHarvestPrecipLoading(false);
+    setHarvestLivePrecip(null);
+    setHarvestPrecipUnavailable(false);
+    setHarvestPrecipIsManual(false);
+    setHarvestAreaName('Selected block');
+    setHarvestFootprintInfo({ buildingCount: 0, totalRoofAreaSqM: 0 });
+  }, []);
+
   const handleEnterSimulateMode = useCallback(() => {
     simulationRequestIdRef.current++;
     rerouteRequestIdRef.current++;
+    harvestRequestIdRef.current++;
     setIsRerouting(false);
     setShowBillboardModal(false);
     setIsPan360(false);
@@ -1115,6 +1744,7 @@ export default function Map3D() {
     clearModeLayers(mapRef.current);
     block24hSeriesRef.current = null;
     cityRerouteSimRef.current = null;
+    resetHarvestState();
     setBlock24hSeries(null);
     setRouteAssessment(null);
     setMapClickTarget(null);
@@ -1138,10 +1768,11 @@ export default function Map3D() {
         spotlightSrc.setData(EMPTY_FC);
       }
     }
-  }, []);
+  }, [resetHarvestState]);
 
-  const handleEnterRerouteMode = useCallback(() => {
+  const resetModesForReroute = useCallback(() => {
     simulationRequestIdRef.current++;
+    harvestRequestIdRef.current++;
     setIsPlaying24h(false);
     setCurrentHour(0);
     currentHourRef.current = 0;
@@ -1149,21 +1780,108 @@ export default function Map3D() {
     setIsPan360(false);
     clearModeLayers(mapRef.current);
     block24hSeriesRef.current = null;
+    resetHarvestState();
     setSelectedBlockBounds(null);
     selectedBlockBoundsRef.current = null;
     setBlock24hSeries(null);
     setMapClickTarget(null);
     activeModeRef.current = 'REROUTE';
     setActiveMode('REROUTE');
+  }, [resetHarvestState]);
 
-    setTimeout(() => {
-      executeRerouteEvaluation(origin, destination, activeDemoScenarioIdRef.current);
-    }, 0);
-  }, [executeRerouteEvaluation, origin, destination]);
+  const handleEnterRerouteMode = useCallback(() => {
+    resetModesForReroute();
+    const nextOrigin = originRef.current || origin;
+    const nextDest = destinationRef.current || destination;
+    if (nextOrigin?.coordinates && nextDest?.coordinates) {
+      setTimeout(() => {
+        executeRerouteEvaluation(nextOrigin, nextDest, activeDemoScenarioIdRef.current);
+      }, 0);
+    }
+  }, [resetModesForReroute, executeRerouteEvaluation, origin, destination]);
+
+  const handleSelectSearchPlace = useCallback((place) => {
+    if (!place?.coordinates || place.coordinates.length < 2) return;
+    setSelectedSearchPlace(place);
+    placeSearchMarkerOnMap({
+      map: mapRef.current,
+      markerRef: searchMarkerRef,
+      place,
+      zoom: SEARCH_RESULT_ZOOM,
+    });
+  }, []);
+
+  const handleClearSearchPlace = useCallback(() => {
+    setSelectedSearchPlace(null);
+    clearSearchMarker(searchMarkerRef);
+  }, []);
+
+  const handleDirectionsToPlace = useCallback(
+    (place) => {
+      const endpoints = resolveDirectionsEndpoints({
+        place,
+        userLocationCoords: userLocationCoordsRef.current,
+        markerLngLat: userLocationMarkerRef.current?.getLngLat?.(),
+      });
+      if (!endpoints) return;
+      const { origin: userOrigin, destination: destPoint } = endpoints;
+
+      resetModesForReroute();
+      setActiveDemoScenarioId(null);
+      activeDemoScenarioIdRef.current = null;
+      setDestination(destPoint);
+      destinationRef.current = destPoint;
+      setDestQuery(destPoint.name);
+      setDestSuggestions([]);
+
+      if (userOrigin) {
+        setOrigin(userOrigin);
+        originRef.current = userOrigin;
+        setOriginQuery(userOrigin.name);
+        setOriginSuggestions([]);
+        setTimeout(() => {
+          executeRerouteEvaluation(userOrigin, destPoint, null);
+        }, 0);
+      } else {
+        setOrigin(null);
+        originRef.current = null;
+        setOriginQuery('');
+        setOriginSuggestions([]);
+        setRouteAssessment(null);
+        routeAssessmentRef.current = null;
+      }
+    },
+    [resetModesForReroute, executeRerouteEvaluation]
+  );
+
+  const handleEnterHarvestMode = useCallback(() => {
+    simulationRequestIdRef.current++;
+    rerouteRequestIdRef.current++;
+    harvestRequestIdRef.current++;
+    setIsPlaying24h(false);
+    setCurrentHour(0);
+    currentHourRef.current = 0;
+    setShowBillboardModal(false);
+    setIsPan360(false);
+    setIsRerouting(false);
+    setIsSimulatingBlock(false);
+    clearModeLayers(mapRef.current);
+    block24hSeriesRef.current = null;
+    cityRerouteSimRef.current = null;
+    setSelectedBlockBounds(null);
+    selectedBlockBoundsRef.current = null;
+    setBlock24hSeries(null);
+    setRouteAssessment(null);
+    setMapClickTarget(null);
+    resetHarvestState();
+    activeModeRef.current = 'HARVEST';
+    setActiveMode('HARVEST');
+  }, [resetHarvestState]);
 
   const handleExitToIdle = useCallback(() => {
     simulationRequestIdRef.current++;
     rerouteRequestIdRef.current++;
+    harvestRequestIdRef.current++;
     setIsPlaying24h(false);
     setCurrentHour(0);
     currentHourRef.current = 0;
@@ -1172,6 +1890,7 @@ export default function Map3D() {
     clearModeLayers(mapRef.current);
     block24hSeriesRef.current = null;
     cityRerouteSimRef.current = null;
+    resetHarvestState();
     setSelectedBlockBounds(null);
     selectedBlockBoundsRef.current = null;
     setBlock24hSeries(null);
@@ -1181,7 +1900,7 @@ export default function Map3D() {
     setIsRerouting(false);
     activeModeRef.current = 'IDLE';
     setActiveMode('IDLE');
-  }, []);
+  }, [resetHarvestState]);
 
   // Callback refs to keep map event handlers completely stable without re-initializing Mapbox
   const executeBlock24hSimulationRef = useRef(executeBlock24hSimulation);
@@ -1212,7 +1931,7 @@ export default function Map3D() {
         pitch: initialView.pitch,
         bearing: initialView.bearing,
         antialias: true,
-        attributionControl: false,
+        attributionControl: true,
       });
 
       mapRef.current = mapInstance;
@@ -1594,6 +2313,9 @@ export default function Map3D() {
             mapInstance.moveLayer('flooded-buildings-layer', labelLayerId);
           } catch {}
         }
+
+        // 12. Integrated SIMULATE & REROUTE analysis layers (empty until triggered)
+        registerIntegratedAnalysisLayers(mapInstance, labelLayerId);
       });
 
       // Handle Map Clicks according to activeMode ('SIMULATE' vs 'REROUTE')
@@ -1604,7 +2326,7 @@ export default function Map3D() {
           targetEl &&
           targetEl.closest &&
           targetEl.closest(
-            '.sim-panel, .timeline-dock, .reroute-panel, .awareness-board, .map-controls-panel, .mode-toggle-banner, .top-left-controls, .top-left-notices, .auth-session-pill'
+            '.sim-panel, .timeline-dock, .reroute-panel, .awareness-board, .map-controls-panel, .mode-toggle-banner, .bottom-right-controls-anchor, .map-search-anchor, .account-menu-anchor, .auth-session-pill, .block-analysis-card, .harvest-panel'
           )
         ) {
           return;
@@ -1613,6 +2335,7 @@ export default function Map3D() {
         const { lng, lat } = e.lngLat;
 
         if (activeModeRef.current === 'SIMULATE') {
+          clearIntegratedAnalysisLayers(mapInstance);
           // 1. Stop existing playback
           setIsPlaying24h(false);
 
@@ -1686,10 +2409,12 @@ export default function Map3D() {
             executeRerouteEvaluation(originRef.current || origin, pickedPoint, null);
           }
           setMapClickTarget(null);
+        } else if (activeModeRef.current === 'HARVEST') {
+          selectHarvestBlockRef.current(lng, lat);
         }
       };
 
-      // Re-sync 3-tier buildings in SIMULATE mode on moveend
+      // Re-sync 3-tier buildings in SIMULATE mode (or boundary in HARVEST mode) on moveend
       const handleMoveEnd = () => {
         if (activeModeRef.current === 'SIMULATE') {
           // Always ensure the selected 16×16 grid boundary stays visible on map move
@@ -1710,6 +2435,11 @@ export default function Map3D() {
               block24hSeriesRef.current.hours[currentHourRef.current] ||
               block24hSeriesRef.current.hours[0];
             syncBlockBuildings3TierRef.current(activeHourState);
+          }
+        } else if (activeModeRef.current === 'HARVEST' && harvestBoundsRef.current) {
+          const boundarySrc = mapInstance.getSource('block-boundary-source');
+          if (boundarySrc && typeof boundarySrc.setData === 'function') {
+            boundarySrc.setData(buildBlockBoundaryGeoJSON(harvestBoundsRef.current));
           }
         } else if (activeModeRef.current === 'REROUTE') {
           const cityWaterSrc = mapInstance.getSource('flood-water-grid');
@@ -1774,9 +2504,15 @@ export default function Map3D() {
         mapInstance.off('mouseleave', 'commute-routes-line', handleRouteMouseLeave);
         mapInstance.off('moveend', handleMoveEnd);
         mapInstance.off('idle', handleMapIdle);
+        stopLocateMeWatch(
+          locateWatchRef,
+          typeof navigator !== 'undefined' ? navigator.geolocation : null
+        );
         userLocationMarkerRef.current?.remove();
         userLocationMarkerRef.current = null;
         userLocationPopupRef.current = null;
+        userLocationCoordsRef.current = null;
+        clearSearchMarker(searchMarkerRef);
         mapInstance.remove();
         mapRef.current = null;
       };
@@ -2002,8 +2738,16 @@ export default function Map3D() {
     }
   }, [viewMode, useFallback]);
 
+  const handleZoomIn = useCallback(() => {
+    mapRef.current?.zoomIn?.({ duration: 250 });
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    mapRef.current?.zoomOut?.({ duration: 250 });
+  }, []);
+
   // Core Map Control: Locate Me via browser Geolocation + LocationIQ reverse geocoding
-  const buildLocatePopupNode = useCallback((addressText, lng, lat) => {
+  const buildLocatePopupNode = useCallback((addressText, lng, lat, accuracyM = null) => {
     const wrap = document.createElement('div');
     wrap.className = 'locate-popup-body';
     const title = document.createElement('div');
@@ -2014,124 +2758,34 @@ export default function Map3D() {
     coords.textContent = `${lat.toFixed(5)}°N, ${lng.toFixed(5)}°E`;
     wrap.appendChild(title);
     wrap.appendChild(coords);
+    const accuracyText = formatLocateAccuracyText(accuracyM);
+    if (accuracyText) {
+      const accEl = document.createElement('div');
+      accEl.className = 'locate-popup-accuracy';
+      accEl.textContent = accuracyText;
+      wrap.appendChild(accEl);
+    }
     return wrap;
   }, []);
 
   const handleLocateMe = useCallback(() => {
-    if (isLocating) return;
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setLocateNotice('Browser geolocation is unavailable.');
-      return;
-    }
-
-    setLocateNotice(null);
-    setIsLocating(true);
-
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const lng = pos.coords.longitude;
-        const lat = pos.coords.latitude;
-        const map = mapRef.current;
-
-        if (map && !useFallback) {
-          if (!userLocationPopupRef.current) {
-            userLocationPopupRef.current = new mapboxgl.Popup({
-              offset: [0, -36],
-              closeButton: true,
-              closeOnClick: false,
-            });
-          }
-          userLocationPopupRef.current.setDOMContent(
-            buildLocatePopupNode('Looking up address…', lng, lat)
-          );
-
-          if (!userLocationMarkerRef.current) {
-            const el = document.createElement('div');
-            el.className = 'user-location-pin-svg';
-            el.setAttribute('aria-label', 'Your location');
-            const svgNS = 'http://www.w3.org/2000/svg';
-            const svg = document.createElementNS(svgNS, 'svg');
-            svg.setAttribute('width', '30');
-            svg.setAttribute('height', '40');
-            svg.setAttribute('viewBox', '0 0 30 40');
-            svg.setAttribute('aria-hidden', 'true');
-            const pinPath = document.createElementNS(svgNS, 'path');
-            pinPath.setAttribute(
-              'd',
-              'M15 1.5C7.82 1.5 2 7.32 2 14.5C2 23.65 15 38.5 15 38.5C15 38.5 28 23.65 28 14.5C28 7.32 22.18 1.5 15 1.5Z'
-            );
-            pinPath.setAttribute('fill', '#EA4335');
-            pinPath.setAttribute('stroke', '#B31412');
-            pinPath.setAttribute('stroke-width', '1.25');
-            const pinHole = document.createElementNS(svgNS, 'circle');
-            pinHole.setAttribute('cx', '15');
-            pinHole.setAttribute('cy', '14.5');
-            pinHole.setAttribute('r', '5.2');
-            pinHole.setAttribute('fill', '#FFFFFF');
-            svg.appendChild(pinPath);
-            svg.appendChild(pinHole);
-            el.appendChild(svg);
-
-            userLocationMarkerRef.current = new mapboxgl.Marker({
-              element: el,
-              anchor: 'bottom',
-            })
-              .setLngLat([lng, lat])
-              .setPopup(userLocationPopupRef.current)
-              .addTo(map);
-          } else {
-            userLocationMarkerRef.current.setLngLat([lng, lat]);
-            if (!userLocationMarkerRef.current.getPopup()) {
-              userLocationMarkerRef.current.setPopup(userLocationPopupRef.current);
-            }
-          }
-
-          if (!userLocationPopupRef.current.isOpen()) {
-            userLocationMarkerRef.current.togglePopup();
-          }
-
-          map.flyTo({
-            center: [lng, lat],
-            zoom: Math.max(map.getZoom(), 15.5),
-            duration: 1000,
-            essential: true,
-          });
-        }
-
-        try {
-          const rev = await reverseGeocodeLocationIQ(lng, lat);
-          const readable = rev?.display_name || 'Current Location';
-          if (userLocationPopupRef.current) {
-            userLocationPopupRef.current.setDOMContent(
-              buildLocatePopupNode(readable, lng, lat)
-            );
-          }
-        } catch {
-          if (userLocationPopupRef.current) {
-            userLocationPopupRef.current.setDOMContent(
-              buildLocatePopupNode('Pinned Location (Address lookup unavailable)', lng, lat)
-            );
-          }
-          setLocateNotice(
-            `Pinned ${lat.toFixed(4)}°N, ${lng.toFixed(4)}°E — LocationIQ address lookup failed.`
-          );
-        } finally {
-          setIsLocating(false);
-        }
-      },
-      (err) => {
-        setIsLocating(false);
-        if (err?.code === 1) {
-          setLocateNotice('Location permission denied. Enable browser location access.');
-        } else if (err?.code === 3) {
-          setLocateNotice('Location request timed out. Please try again.');
-        } else {
-          setLocateNotice('Current location is unavailable.');
-        }
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
-    );
-  }, [isLocating, useFallback, buildLocatePopupNode]);
+    startLocateMeSession({
+      geolocation: typeof navigator !== 'undefined' ? navigator.geolocation : null,
+      isSecureContext: typeof window !== 'undefined' ? window.isSecureContext : true,
+      map: mapRef.current,
+      useFallback,
+      markerRef: userLocationMarkerRef,
+      popupRef: userLocationPopupRef,
+      coordsRef: userLocationCoordsRef,
+      activeWatchRef: locateWatchRef,
+      MarkerClass: mapboxgl.Marker,
+      PopupClass: mapboxgl.Popup,
+      reverseGeocodeFn: reverseGeocodeLocationIQ,
+      buildPopupNode: buildLocatePopupNode,
+      setIsLocating,
+      setLocateNotice,
+    });
+  }, [useFallback, buildLocatePopupNode]);
 
   const isAngled3D = viewMode === 'angled3D';
   const activeHourState =
@@ -2139,8 +2793,24 @@ export default function Map3D() {
       ? block24hSeries.hours[currentHour] || block24hSeries.hours[0]
       : null;
 
+  const hasBottomSheet =
+    (activeMode === 'SIMULATE' && Boolean(block24hSeries)) ||
+    (activeMode === 'HARVEST' && Boolean(harvestBounds)) ||
+    activeMode === 'REROUTE';
+
+  const isRightPanelOpen =
+    activeMode === 'SIMULATE' ||
+    activeMode === 'REROUTE' ||
+    (activeMode === 'HARVEST' && Boolean(harvestBounds));
+
+  const stopMapEvent = (e) => e.stopPropagation();
+
   return (
-    <div className="map-viewport">
+    <div
+      className={`map-viewport ${hasBottomSheet ? 'has-bottom-sheet' : ''} ${
+        isRightPanelOpen ? 'has-right-panel' : ''
+      }`}
+    >
       {/* Mapbox GL JS 3D container */}
       <div
         ref={mapContainerRef}
@@ -2181,99 +2851,80 @@ export default function Map3D() {
         </>
       )}
 
-      {/* Top-Left Core Map Controls: View Toggle + Pan 360 + Locate Me */}
-      <div className="top-left-controls">
-        <button
-          type="button"
-          onClick={handleToggleView}
-          aria-pressed={isAngled3D}
-          className={`view-toggle-btn ${isAngled3D ? 'active is-3d' : 'is-top'}`}
-          title="Toggle between pitched 3D View and flat top-down 2D View"
-        >
-          <Layers size={14} />
-          <span className="view-toggle-text">View</span>
-          <span className={`view-toggle-state ${isAngled3D ? 'on' : 'off'}`}>
-            {isAngled3D ? '3D' : '2D'}
-          </span>
-        </button>
+      {/* Google Maps Style Top-Left Search Bar + Selected Place Card */}
+      <MapSearchBar
+        selectedPlace={selectedSearchPlace}
+        onSelectPlace={handleSelectSearchPlace}
+        onClearPlace={handleClearSearchPlace}
+        onDirectionsToPlace={handleDirectionsToPlace}
+      />
 
-        <button
-          type="button"
-          onClick={() => setIsPan360((prev) => !prev)}
-          aria-pressed={isPan360}
-          className={`pan360-btn ${isPan360 ? 'active' : ''}`}
-          title="Pan freely in any direction and rotate 360 degrees around the current centre"
-        >
-          <RotateCw size={14} />
-          <span>Pan 360</span>
-        </button>
+      {/* Google Maps Style Bottom-Right Control Stack (View, Pan 360, Locate Me, Zoom +/-) */}
+      <MapControlStack
+        isAngled3D={isAngled3D}
+        isPan360={isPan360}
+        isLocating={isLocating}
+        locateNotice={locateNotice}
+        isRightPanelOpen={isRightPanelOpen}
+        onToggleView={handleToggleView}
+        onTogglePan360={() => setIsPan360((prev) => !prev)}
+        onLocateMe={handleLocateMe}
+        onDismissLocateNotice={() => setLocateNotice(null)}
+        onZoomIn={handleZoomIn}
+        onZoomOut={handleZoomOut}
+      />
 
-        <button
-          type="button"
-          onClick={handleLocateMe}
-          disabled={isLocating}
-          className={`locate-me-btn ${isLocating ? 'is-loading' : ''}`}
-          title="Pin and center map on your current location"
-          aria-busy={isLocating}
-        >
-          {isLocating ? (
-            <Loader2 size={14} className="spin-icon" />
-          ) : (
-            <LocateFixed size={14} />
-          )}
-          <span>{isLocating ? 'Locating…' : 'Locate Me'}</span>
-        </button>
-      </div>
-
-      {(isPan360 || locateNotice) && (
-        <div className="top-left-notices">
-          {isPan360 && (
-            <div className="pan360-hint" role="status">
-              <RotateCw size={12} />
-              <span>Drag to pan, right-click drag (or Ctrl + drag) to rotate</span>
-            </div>
-          )}
-          {locateNotice && (
-            <div className="locate-notice" role="status">
-              <span>{locateNotice}</span>
-              <button
-                type="button"
-                onClick={() => setLocateNotice(null)}
-                className="locate-notice-close"
-                aria-label="Dismiss location notice"
-              >
-                <X size={12} />
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Primary Two-Mode Launcher Bar (SIMULATE | REROUTE) */}
+      {/* Primary Mode Launcher Bar (Simulate | Reroute | Harvest) */}
       <div className="mode-launcher-bar" role="toolbar" aria-label="Operational Modes">
         <button
           type="button"
           onClick={handleEnterSimulateMode}
           className={`mode-launcher-btn ${activeMode === 'SIMULATE' ? 'active' : ''}`}
         >
-          SIMULATE
+          Simulate
         </button>
         <button
           type="button"
           onClick={handleEnterRerouteMode}
           className={`mode-launcher-btn ${activeMode === 'REROUTE' ? 'active' : ''}`}
         >
-          REROUTE
+          Reroute
+        </button>
+        <button
+          type="button"
+          onClick={handleEnterHarvestMode}
+          className={`mode-launcher-btn ${activeMode === 'HARVEST' ? 'active' : ''}`}
+          aria-label="Harvest mode"
+          title="Area-Specific Rainwater Harvesting Engine"
+        >
+          <Droplets size={13} aria-hidden="true" />
+          <span>Harvest</span>
         </button>
         {activeMode !== 'IDLE' && (
           <button
             type="button"
             onClick={handleExitToIdle}
             className="mode-exit-pill"
-            aria-label={activeMode === 'SIMULATE' ? 'Exit simulation' : 'Exit Reroute'}
-            title={activeMode === 'SIMULATE' ? 'Exit simulation' : 'Exit Reroute'}
+            aria-label={
+              activeMode === 'SIMULATE'
+                ? 'Exit simulation'
+                : activeMode === 'HARVEST'
+                  ? 'Exit harvest'
+                  : 'Exit reroute'
+            }
+            title={
+              activeMode === 'SIMULATE'
+                ? 'Exit simulation'
+                : activeMode === 'HARVEST'
+                  ? 'Exit harvest'
+                  : 'Exit reroute'
+            }
           >
-            {activeMode === 'SIMULATE' ? 'Exit simulation' : 'Exit Reroute'}
+            {activeMode === 'SIMULATE'
+              ? 'Exit simulation'
+              : activeMode === 'HARVEST'
+                ? 'Exit harvest'
+                : 'Exit reroute'}
           </button>
         )}
       </div>
@@ -2283,6 +2934,14 @@ export default function Map3D() {
         <div className="simulate-prompt-banner" role="status">
           <span className="prompt-pulse-dot" />
           <span>Select a block on the map to simulate.</span>
+        </div>
+      )}
+
+      {/* Prompt Banner when HARVEST mode is entered before a block is clicked */}
+      {activeMode === 'HARVEST' && !harvestBounds && (
+        <div className="simulate-prompt-banner" role="status">
+          <span className="prompt-pulse-dot" />
+          <span>Click a block to analyse its rooftops.</span>
         </div>
       )}
 
@@ -2301,7 +2960,13 @@ export default function Map3D() {
           MODE 1: SIMULATE — Localized 24-Hour 16 × 16 Block Panel & Legend
           ===================================================================== */}
       {activeMode === 'SIMULATE' && (
-        <aside className="sim-panel" aria-label="16x16 Block 24-Hour Flood Simulation Controls">
+        <aside
+          className="sim-panel"
+          aria-label="16x16 Block 24-Hour Flood Simulation Controls"
+          onWheel={stopMapEvent}
+          onTouchMove={stopMapEvent}
+          onMouseDown={stopMapEvent}
+        >
           <div className="sim-panel-header">
             <div>
               <div className="sim-panel-title">16&times;16 Block 24h Twin</div>
@@ -2528,31 +3193,40 @@ export default function Map3D() {
           (Clean map view: no SWD drain lines, no BBMP hotspot dots, no blue tiles)
           ===================================================================== */}
       {activeMode === 'REROUTE' && (
-        <aside className="sim-panel reroute-panel" aria-label="Bengaluru Flood Rerouting Controls">
-          <div className="sim-panel-header">
-            <div>
-              <div className="sim-panel-title">Flood Directions</div>
-              <div className="sim-panel-subtitle">
-                Least-Clogged Route Finder
+        <aside
+          className="sim-panel reroute-panel"
+          aria-label="Bengaluru Flood Rerouting Controls"
+          onWheel={stopMapEvent}
+          onTouchMove={stopMapEvent}
+          onMouseDown={stopMapEvent}
+        >
+          <div className="reroute-header">
+            <div className="sim-panel-header">
+              <div>
+                <div className="sim-panel-title">Flood Directions</div>
+                <div className="sim-panel-subtitle">
+                  Least-Clogged Route Finder
+                </div>
               </div>
-            </div>
-            <div className="reroute-header-actions">
-              <span className="sim-badge sim-badge-live">
-                {activeDemoScenarioId ? 'DEMO / SIMULATED' : 'Live'}
-              </span>
-              <button
-                type="button"
-                onClick={handleExitToIdle}
-                className="reroute-close-icon-btn"
-                title="Exit Reroute"
-                aria-label="Exit Reroute mode"
-              >
-                <X size={14} />
-              </button>
+              <div className="reroute-header-actions">
+                <span className="sim-badge sim-badge-live">
+                  {activeDemoScenarioId ? 'DEMO / SIMULATED' : 'Live'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleExitToIdle}
+                  className="reroute-close-icon-btn"
+                  title="Exit reroute"
+                  aria-label="Exit reroute"
+                >
+                  <X size={14} />
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* a) Demo 1 & Demo 2 Buttons (tagged DEMO / SIMULATED) */}
+          <div className="reroute-body">
+            {/* a) Demo 1 & Demo 2 Buttons (tagged DEMO / SIMULATED) */}
           <div className="demo-section">
             <div className="demo-section-header">
               <span className="sim-section-caption">Demo Scenarios</span>
@@ -2675,13 +3349,15 @@ export default function Map3D() {
                 onClick={() => {
                   const nextOrigin = destinationRef.current || destination;
                   const nextDest = originRef.current || origin;
-                  setOrigin(nextOrigin);
-                  setDestination(nextDest);
-                  originRef.current = nextOrigin;
-                  destinationRef.current = nextDest;
-                  setOriginQuery(nextOrigin.name);
-                  setDestQuery(nextDest.name);
-                  executeRerouteEvaluation(nextOrigin, nextDest, activeDemoScenarioIdRef.current);
+                  setOrigin(nextOrigin || null);
+                  setDestination(nextDest || null);
+                  originRef.current = nextOrigin || null;
+                  destinationRef.current = nextDest || null;
+                  setOriginQuery(nextOrigin?.name || '');
+                  setDestQuery(nextDest?.name || '');
+                  if (nextOrigin?.coordinates && nextDest?.coordinates) {
+                    executeRerouteEvaluation(nextOrigin, nextDest, activeDemoScenarioIdRef.current);
+                  }
                 }}
                 className="sim-pick-btn"
                 title="Swap Origin and Destination"
@@ -2695,7 +3371,7 @@ export default function Map3D() {
                 onClick={async () => {
                   let currentOrig = originRef.current || origin;
                   let currentDest = destinationRef.current || destination;
-                  if (originQuery && originQuery.trim() !== currentOrig.name) {
+                  if (originQuery && originQuery.trim() !== currentOrig?.name) {
                     const oRes = await searchPlaces(originQuery);
                     if (oRes.length > 0) {
                       currentOrig = { name: oRes[0].name, coordinates: oRes[0].coordinates };
@@ -2703,7 +3379,7 @@ export default function Map3D() {
                       originRef.current = currentOrig;
                     }
                   }
-                  if (destQuery && destQuery.trim() !== currentDest.name) {
+                  if (destQuery && destQuery.trim() !== currentDest?.name) {
                     const dRes = await searchPlaces(destQuery);
                     if (dRes.length > 0) {
                       currentDest = { name: dRes[0].name, coordinates: dRes[0].coordinates };
@@ -2711,7 +3387,9 @@ export default function Map3D() {
                       destinationRef.current = currentDest;
                     }
                   }
-                  executeRerouteEvaluation(currentOrig, currentDest, activeDemoScenarioIdRef.current);
+                  if (currentOrig?.coordinates && currentDest?.coordinates) {
+                    executeRerouteEvaluation(currentOrig, currentDest, activeDemoScenarioIdRef.current);
+                  }
                 }}
                 className="sim-pick-btn reroute-go-btn"
               >
@@ -2965,8 +3643,67 @@ export default function Map3D() {
               )}
             </>
           )}
+          </div>
         </aside>
       )}
+
+      <BlockAnalysisCard
+        activeMode={activeMode}
+        series={block24hSeries}
+        currentHour={currentHour}
+        liveRainfallMmHr={rainfallMmHr}
+        liveCloggingPercent={cloggingPercent}
+        hourlyForecastUsed={Boolean(
+          Array.isArray(liveWeather.hourlyPrecipitation) &&
+            liveWeather.hourlyPrecipitation.some((v) => Number(v) > 0.5)
+        )}
+        mapRef={mapRef}
+        onAffectedRoadsChange={handleBlockAffectedRoadsChange}
+        onCatchmentOverlayChange={handleBlockCatchmentOverlayChange}
+        onHotspotSelect={handleBlockHotspotSelect}
+        onJumpToHour={(hr) => {
+          setIsPlaying24h(false);
+          handleSelectHour(hr);
+        }}
+      />
+
+      <HarvestPanel
+        activeMode={activeMode}
+        bounds={harvestBounds}
+        areaName={harvestAreaName}
+        isLoadingFootprints={harvestLoading}
+        footprintInfo={harvestFootprintInfo}
+        roofAreaSqM={harvestRoofAreaSqM}
+        isManualOverride={harvestIsManualOverride}
+        precipMm={harvestPrecipMm}
+        isPrecipLoading={harvestPrecipLoading}
+        livePrecipInfo={harvestLivePrecip}
+        isPrecipUnavailable={harvestPrecipUnavailable}
+        isPrecipManual={harvestPrecipIsManual}
+        materialId={harvestMaterialId}
+        onRoofAreaChange={(nextArea) => {
+          setHarvestRoofAreaSqM(nextArea);
+          setHarvestIsManualOverride(true);
+        }}
+        onResetToBlockValues={() => {
+          if (harvestFootprintInfo.buildingCount > 0) {
+            setHarvestRoofAreaSqM(harvestFootprintInfo.totalRoofAreaSqM);
+          }
+          setHarvestIsManualOverride(false);
+        }}
+        onPrecipChange={(nextMm) => {
+          setHarvestPrecipMm(nextMm);
+          setHarvestPrecipIsManual(true);
+        }}
+        onResetToLivePrecip={() => {
+          if (harvestLivePrecip && typeof harvestLivePrecip.valueMm === 'number') {
+            setHarvestPrecipMm(harvestLivePrecip.valueMm);
+            setHarvestPrecipIsManual(false);
+          }
+        }}
+        onMaterialChange={setHarvestMaterialId}
+        onExit={handleExitToIdle}
+      />
 
       {/* Centered Dismissible Highway VMS Billboard Modal (opened by "Send to Billboard") */}
       <BillboardAlertPanel

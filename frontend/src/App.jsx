@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Loader2, LogOut, LogIn } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import LoginPage from './components/auth/LoginPage';
+import AccountMenu from './components/auth/AccountMenu';
 import Map3D from './components/Map3D';
 import { supabase } from './lib/supabase';
 import { signOut } from './services/authPlaceholder';
@@ -83,32 +84,12 @@ export default function App() {
   return (
     <>
       <Map3D />
-      <div className="auth-session-pill">
-        {session ? (
-          <button
-            type="button"
-            onClick={handleSignOut}
-            disabled={isSigningOut}
-            className="auth-session-btn"
-            aria-label="Sign out"
-            title="Sign out"
-          >
-            <LogOut size={13} aria-hidden="true" />
-            <span>{isSigningOut ? 'Signing out…' : 'Sign out'}</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setEnteredAsGuest(false)}
-            className="auth-session-btn"
-            aria-label="Back to login"
-            title="Back to login"
-          >
-            <LogIn size={13} aria-hidden="true" />
-            <span>Back to login</span>
-          </button>
-        )}
-      </div>
+      <AccountMenu
+        session={session}
+        isSigningOut={isSigningOut}
+        onSignOut={handleSignOut}
+        onBackToLogin={() => setEnteredAsGuest(false)}
+      />
     </>
   );
 }
