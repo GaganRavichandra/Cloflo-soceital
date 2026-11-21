@@ -688,6 +688,52 @@ body,
   border-color: rgba(10, 132, 255, 0.45);
 }
 
+.sim-vehicle-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.sim-vehicle-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+
+.sim-vehicle-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 10px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.sim-vehicle-btn:hover {
+  border-color: rgba(10, 132, 255, 0.45);
+  color: var(--text-primary);
+}
+
+.sim-vehicle-btn.active {
+  background: rgba(10, 132, 255, 0.18);
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
+  font-weight: 600;
+}
+
+.sim-route-reason {
+  font-size: 10px;
+  color: var(--text-tertiary);
+  line-height: 1.3;
+  margin-top: 2px;
+}
+
 .sim-route-cards {
   display: flex;
   flex-direction: column;
@@ -1160,6 +1206,282 @@ body,
 .timeline-marker-btn:hover {
   color: var(--text-primary);
   background: rgba(255, 255, 255, 0.07);
+}
+
+/* =====================================================================
+   Dynamic Island Billboard Alert Panel & Highway VMS LED Matrix Modal
+   ===================================================================== */
+.sim-billboard-container {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+
+.sim-dynamic-island {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-radius: 14px;
+  background: rgba(28, 28, 30, 0.95);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.sim-island-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sim-island-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.sim-island-status-group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sim-island-pill {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  line-height: 1.1;
+}
+
+.sim-island-route {
+  font-size: 11px;
+  font-weight: 600;
+  color: #FFFFFF;
+  line-height: 1.2;
+}
+
+.sim-island-right {
+  flex-shrink: 0;
+  margin-left: 6px;
+}
+
+.sim-island-badge-reroute {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(48, 209, 88, 0.2);
+  color: #30D158;
+  border: 1px solid rgba(48, 209, 88, 0.4);
+}
+
+.sim-island-badge-direct {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(10, 132, 255, 0.18);
+  color: #0A84FF;
+  border: 1px solid rgba(10, 132, 255, 0.35);
+}
+
+.sim-billboard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+}
+
+.sim-billboard-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+
+.sim-billboard-label {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  font-size: 10px;
+}
+
+.sim-billboard-value {
+  color: var(--text-secondary);
+  text-align: right;
+  word-break: break-word;
+}
+
+.sim-billboard-footer-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  margin-top: 2px;
+}
+
+.sim-billboard-send-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(10, 132, 255, 0.15);
+  border: 1px solid rgba(10, 132, 255, 0.4);
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.sim-billboard-send-btn:hover {
+  background: rgba(10, 132, 255, 0.28);
+  border-color: #0A84FF;
+}
+
+/* Highway Variable Message Sign (VMS) Preview Modal */
+.sim-vms-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.sim-vms-modal-card {
+  width: 100%;
+  max-width: 580px;
+  background: #141416;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 14px;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.85);
+  overflow: hidden;
+  animation: vmsFadeIn 0.18s ease-out;
+}
+
+@keyframes vmsFadeIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.sim-vms-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: #1C1C1E;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.sim-vms-live-indicator {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #F59E0B;
+  box-shadow: 0 0 8px #F59E0B;
+  animation: pulse 1.5s infinite;
+}
+
+.sim-vms-matrix-display {
+  padding: 16px;
+  background: #08080A;
+}
+
+.sim-vms-matrix-bezel {
+  background: #000000;
+  border: 2px solid #F59E0B;
+  border-radius: 6px;
+  padding: 14px 16px;
+  box-shadow: inset 0 0 16px rgba(245, 158, 11, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.sim-vms-matrix-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  color: #FBBF24;
+  letter-spacing: 0.05em;
+  line-height: 1.4;
+  text-shadow: 0 0 4px rgba(251, 191, 36, 0.6);
+}
+
+.sim-vms-line-highlight {
+  color: #38BDF8;
+  border-bottom: 1px dashed rgba(245, 158, 11, 0.35);
+  padding-bottom: 4px;
+  text-shadow: 0 0 4px rgba(56, 189, 248, 0.6);
+}
+
+.sim-vms-line-alert {
+  color: #EF4444;
+  text-shadow: 0 0 5px rgba(239, 68, 68, 0.7);
+}
+
+.sim-vms-line-alt {
+  color: #34D399;
+  text-shadow: 0 0 4px rgba(52, 211, 153, 0.6);
+}
+
+.sim-vms-footer-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: #18181A;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.sim-vms-close-btn {
+  padding: 5px 12px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border-subtle);
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.sim-vms-close-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
 }
 
 .timeline-marker-btn.active {
