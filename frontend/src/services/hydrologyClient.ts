@@ -5,6 +5,7 @@ import { supabase, isSupabaseConfigured } from '../lib/supabase';
 export interface HydrologyParams {
   basinId?: string;
   rainfallRateMmHr?: number;
+  cloggingPercent?: number;
   simulationHour?: number;
   mitigationActive?: boolean;
 }
@@ -14,7 +15,8 @@ export async function fetchHydrologySimulation(
 ): Promise<BasinHydrologyState> {
   const forceLocal = import.meta.env.VITE_USE_LOCAL_SIMULATION === 'true';
   const hour = params.simulationHour ?? 4;
-  const rainfall = params.rainfallRateMmHr ?? 65;
+  const rainfall = params.rainfallRateMmHr ?? 120;
+  const clogging = params.cloggingPercent ?? 70;
   const isMitigated = params.mitigationActive ?? false;
 
   if (isSupabaseConfigured && !forceLocal && supabase) {
@@ -23,6 +25,7 @@ export async function fetchHydrologySimulation(
         body: {
           basin_id: params.basinId || 'bellandur_orr_basin',
           rainfall_rate_mm_hr: rainfall,
+          clogging_percent: clogging,
           simulation_hour: hour,
           mitigation_active: isMitigated,
         },
