@@ -1,5 +1,18 @@
 import React, { useEffect, useMemo, useRef } from 'react';
-import { ShieldAlert, ShieldCheck, Radio, Car, X } from 'lucide-react';
+import { ShieldAlert, Radio, Car, X } from 'lucide-react';
+
+/**
+ * Show the "Send to Billboard" control ONLY when the currently selected route
+ * is Affected / inundated (red). Hide it for Recommended / Clear / Caution routes.
+ */
+export function shouldShowBillboardButton(route) {
+  return Boolean(
+    route &&
+      (route.passability === 'IMPASSABLE' ||
+        route.has_confirmed_closure ||
+        (route.confirmed_closures_count || 0) > 0)
+  );
+}
 
 export default function BillboardAlertPanel({
   isOpen,
@@ -12,9 +25,10 @@ export default function BillboardAlertPanel({
   destination,
 }) {
   const dismissBtnRef = useRef(null);
+  const canDisplay = Boolean(isOpen && shouldShowBillboardButton(selectedRoute));
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!canDisplay) return;
     dismissBtnRef.current?.focus();
 
     const handleKeyDown = (e) => {
@@ -25,23 +39,16 @@ export default function BillboardAlertPanel({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onDismiss]);
+  }, [canDisplay, onDismiss]);
 
   const details = useMemo(() => {
-    if (!selectedRoute) return null;
+    if (!canDisplay || !selectedRoute) return null;
 
     const blockedSegs = (selectedRoute.segments || []).filter(
       (s) =>
         s.restriction === 'CONFIRMED_CLOSURE' ||
         s.restriction === 'WATERLOGGED_IMPASSABLE' ||
         s.passability === 'IMPASSABLE'
-    );
-
-    const hasBlockedSegment = Boolean(
-      selectedRoute.passability === 'IMPASSABLE' ||
-        selectedRoute.has_confirmed_closure ||
-        (selectedRoute.confirmed_closures_count || 0) > 0 ||
-        blockedSegs.length > 0
     );
 
     // Collect blocked road / location names strictly from existing flood evaluation & alert fields
@@ -71,7 +78,6 @@ export default function BillboardAlertPanel({
     }
 
     if (
-      hasBlockedSegment &&
       selectedRoute.id === assessment?.primary_route?.id &&
       billboardData?.affectedRoad &&
       billboardData.affectedRoad !== selectedRoute.name
@@ -91,18 +97,15 @@ export default function BillboardAlertPanel({
       assessment?.simulation_provenance?.rainfall_source === 'DEMO_SIMULATED_STORM';
 
     return {
-      hasBlockedSegment,
       blockedNames: names,
       clearAlternative,
       isDemo,
     };
-  }, [selectedRoute, assessment, billboardData, vehicleProfile]);
+  }, [canDisplay, selectedRoute, assessment, billboardData, vehicleProfile]);
 
-  if (!isOpen || !selectedRoute || !details) return null;
+  if (!canDisplay || !selectedRoute || !details) return null;
 
-  const { hasBlockedSegment, blockedNames, clearAlternative, isDemo } = details;
-  const isUnknownCoverage = (selectedRoute.unknown_coverage_pct || 0) > 50;
-  const isCautionOnly = !hasBlockedSegment && selectedRoute.passability === 'CAUTION';
+  const { blockedNames, clearAlternative, isDemo } = details;
 
   return (
     <div
@@ -111,26 +114,15 @@ export default function BillboardAlertPanel({
       aria-modal="true"
       aria-labelledby="billboard-modal-title"
     >
-      <div
-        className={`sim-vms-modal-card ${
-          hasBlockedSegment ? 'is-blocked' : 'is-clear'
-        }`}
-      >
+      <div className="sim-vms-modal-card is-blocked">
         <div className="sim-vms-modal-header">
           <div className="vms-header-left">
-            {hasBlockedSegment ? (
-              <ShieldAlert size={16} className="vms-icon-blocked" />
-            ) : (
-              <ShieldCheck size={16} className="vms-icon-clear" />
-            )}
+            <ShieldAlert size={16} className="vms-icon-blocked" />
             <span id="billboard-modal-title" className="vms-header-title">
               <Radio size={12} />
-              HIGHWAY VMS BILLBOARD &middot;{' '}
-              {hasBlockedSegment ? 'BLOCKED ROAD ALERT' : 'ROUTE CLEAR'}
+              HIGHWAY VMS BILLBOARD &middot; BLOCKED ROAD ALERT
             </span>
-            {isDemo && (
-              <span className="vms-demo-pill">DEMO / SIMULATED</span>
-            )}
+            {isDemo && <span className="vms-demo-pill">DEMO / SIMULATED</span>}
           </div>
           <button
             type="button"
@@ -143,15 +135,9 @@ export default function BillboardAlertPanel({
         </div>
 
         <div className="sim-vms-matrix-display">
-          <div
-            className={`sim-vms-matrix-bezel ${
-              hasBlockedSegment ? 'bezel-blocked' : 'bezel-clear'
-            }`}
-          >
+          <div className="sim-vms-matrix-bezel bezel-blocked">
             <div className="sim-vms-matrix-line sim-vms-line-highlight">
-              <span>
-                {hasBlockedSegment ? '[STATUS]: ROAD BLOCKED / IMPASSABLE' : '[STATUS]: ROUTE CLEAR'}
-              </span>
+              <span>[STATUS]: ROAD BLOCKED / IMPASSABLE</span>
               <span>[{billboardData?.directionOfTravel || 'EN ROUTE'}]</span>
             </div>
 
@@ -159,7 +145,7 @@ export default function BillboardAlertPanel({
               <span className="vms-detail-label">SELECTED ROUTE</span>
               <span className="vms-detail-val">
                 {selectedRoute.name} ({selectedRoute.distance_km} km &middot;{' '}
-                {selectedRoute.duration_mins} mins)
+                {selectedRoute.duration_mins} min)
               </span>
             </div>
 
@@ -179,53 +165,28 @@ export default function BillboardAlertPanel({
               </span>
             </div>
 
-            {hasBlockedSegment ? (
-              <>
-                <div className="sim-vms-matrix-line sim-vms-line-alert vms-blocked-list-box">
-                  <div>
-                    <div style={{ marginBottom: 4 }}>
-                      [BLOCKED ROAD(S) / LOCATIONS]:
-                    </div>
-                    {blockedNames.length > 0 ? (
-                      <ul className="vms-road-list">
-                        {blockedNames.map((name) => (
-                          <li key={name}>{name}</li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <div>
-                        Modelled flood inundation along {selectedRoute.name} (Peak{' '}
-                        {selectedRoute.max_water_depth_cm} cm — per-street names unavailable from Directions)
-                      </div>
-                    )}
-                  </div>
-                </div>
-                {clearAlternative && (
-                  <div className="sim-vms-matrix-line sim-vms-line-alt">
-                    [SUGGESTED DIVERSION]: {clearAlternative.name.toUpperCase()} &middot;{' '}
-                    {clearAlternative.distance_km} KM &middot;{' '}
-                    {clearAlternative.duration_mins} MINS
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="sim-vms-matrix-line sim-vms-line-alt">
-                {isUnknownCoverage ? (
-                  <span>
-                    [NOTICE]: NO BLOCKED SEGMENTS DETECTED IN DATASET, BUT{' '}
-                    {selectedRoute.unknown_coverage_pct}% OF ROUTE IS OUTSIDE MONITORED BOUNDS (UNVERIFIED).
-                  </span>
-                ) : isCautionOnly ? (
-                  <span>
-                    [ROUTE CLEAR WITH CAUTION]: MINOR PONDING ({selectedRoute.max_water_depth_cm} CM)
-                    &mdash; NO BLOCKED SEGMENTS FOR YOUR VEHICLE PROFILE.
-                  </span>
+            <div className="sim-vms-matrix-line sim-vms-line-alert vms-blocked-list-box">
+              <div>
+                <div style={{ marginBottom: 4 }}>[BLOCKED ROAD(S) / LOCATIONS]:</div>
+                {blockedNames.length > 0 ? (
+                  <ul className="vms-road-list">
+                    {blockedNames.map((name) => (
+                      <li key={name}>{name}</li>
+                    ))}
+                  </ul>
                 ) : (
-                  <span>
-                    [ROUTE CLEAR]: NO FLOODED OR BLOCKED ROADS DETECTED (PEAK{' '}
-                    {selectedRoute.max_water_depth_cm} CM) FOR YOUR VEHICLE PROFILE.
-                  </span>
+                  <div>
+                    Modelled flood inundation along {selectedRoute.name} (Peak{' '}
+                    {selectedRoute.max_water_depth_cm} cm — per-street names unavailable from Directions)
+                  </div>
                 )}
+              </div>
+            </div>
+
+            {clearAlternative && (
+              <div className="sim-vms-matrix-line sim-vms-line-alt">
+                [SUGGESTED DIVERSION]: {clearAlternative.name.toUpperCase()} &middot;{' '}
+                {clearAlternative.distance_km} KM &middot; {clearAlternative.duration_mins} MIN
               </div>
             )}
           </div>

@@ -11,6 +11,8 @@ import {
   Radio,
   ArrowUpDown,
   MapPin,
+  Layers,
+  RotateCw,
   X,
 } from 'lucide-react';
 import {
@@ -31,7 +33,11 @@ import { sampleDemFromMap } from '../services/terrainDem';
 import { assessRouteOptions } from '../services/routeAssessment';
 import { VEHICLE_PROFILES } from '../types/routing';
 import { DynamicRerouteManager } from '../services/dynamicRerouting';
-import BillboardAlertPanel from './routing/BillboardAlertPanel';
+import BillboardAlertPanel, { shouldShowBillboardButton } from './routing/BillboardAlertPanel';
+import {
+  DEMO_REROUTE_SCENARIOS,
+  buildDemoRouteAssessment,
+} from '../data/demoRerouteScenarios';
 import {
   generateBillboardAlert,
   identifyRouteDivergenceAndAffectedSection,
@@ -84,54 +90,6 @@ const VEHICLE_UI_OPTIONS = [
   { id: 'SUV_HIGH_CLEARANCE', shortLabel: 'SUV', Icon: Truck },
   { id: 'TWO_WHEELER', shortLabel: 'Two-Wheeler', Icon: Bike },
   { id: 'EMERGENCY_VEHICLE', shortLabel: 'Emergency', Icon: Siren },
-];
-
-// Strictly Two Selectable Flood Rerouting Demonstration Scenarios (Explicitly labelled DEMO / SIMULATED)
-const DEMO_REROUTE_SCENARIOS = [
-  {
-    id: 'demo_scenario_1',
-    badge: 'DEMO / SIMULATED',
-    title: 'Demo Scenario 1: ORR Bellandur Underpass Flood',
-    subtitle: 'Silk Board Junction → EcoSpace Tech Park (Diverts via HSR / Sarjapur Ridge)',
-    demoRainfallMmHr: 90,
-    demoCloggingPct: 70,
-    origin: { name: 'Silk Board Junction', coordinates: [77.6238, 12.9177] },
-    destination: { name: 'EcoSpace Tech Park, Bellandur', coordinates: [77.6848, 12.9260] },
-    simulatedAlert: {
-      id: 'demo_sim_alert_1',
-      title: '[DEMO / SIMULATED] Bellandur ORR Underpass Blocked (56 cm)',
-      description: 'Simulated 56 cm waterlogging on ORR Bellandur–EcoSpace service lane',
-      location_name: 'Bellandur / EcoSpace ORR Underpass',
-      coordinates: [77.6740, 12.9250],
-      water_depth_cm: 56.0,
-      severity: 'CRITICAL',
-      status: 'ACTIVE',
-      is_stranded: false,
-      source: 'DEMO_SIMULATED',
-    },
-  },
-  {
-    id: 'demo_scenario_2',
-    badge: 'DEMO / SIMULATED',
-    title: 'Demo Scenario 2: Domlur / Inner Ring Road Valley Flood',
-    subtitle: 'KR Circle / Vidhana Soudha → Marathahalli Bridge (Diverts via Old Airport Ridge)',
-    demoRainfallMmHr: 90,
-    demoCloggingPct: 70,
-    origin: { name: 'KR Circle / Vidhana Soudha', coordinates: [77.5946, 12.9716] },
-    destination: { name: 'Marathahalli Bridge', coordinates: [77.7011, 12.9562] },
-    simulatedAlert: {
-      id: 'demo_sim_alert_2',
-      title: '[DEMO / SIMULATED] Domlur Flyover / IRR Valley Flooded (48 cm)',
-      description: 'Simulated 48 cm road inundation at Domlur Inner Ring Road dip',
-      location_name: 'Domlur Flyover / IRR Valley',
-      coordinates: [77.6387, 12.9609],
-      water_depth_cm: 48.0,
-      severity: 'CRITICAL',
-      status: 'ACTIVE',
-      is_stranded: false,
-      source: 'DEMO_SIMULATED',
-    },
-  },
 ];
 
 // Procedural 3D building footprint data around central Bengaluru [77.5946, 12.9716]
@@ -268,6 +226,11 @@ export default function Map3D() {
 
   // Camera view state: 'angled3D' (pitch: 55, bearing: -15) | 'topDown3D' (pitch: 0, bearing: 0)
   const [viewMode, setViewMode] = useState('angled3D');
+  const [isPan360, setIsPan360] = useState(false);
+  const isPan360Ref = useRef(false);
+  const pan360CenterRef = useRef(null);
+  const isInternalCameraRef = useRef(false);
+  const suppressNextClickRef = useRef(false);
   const [useFallback, setUseFallback] = useState(() => !hasValidMapboxToken());
 
   // SIMULATE Mode (Localized 16 × 16 Block 24-Hour Simulation) State
@@ -360,7 +323,7 @@ export default function Map3D() {
     });
   }, [routeAssessment, selectedRouteId, origin, destination, liveWeather]);
 
-  // Rank evaluated routes for display: Recommended, Second best, Third best, and Closed
+  // Rank evaluated routes for display and map status pills (Recommended / Flood exposure / Affected)
   const rankedReroutes = useMemo(() => {
     if (!routeAssessment) return [];
     const list =
@@ -368,34 +331,37 @@ export default function Map3D() {
         ? routeAssessment.candidate_routes
         : [routeAssessment.primary_route, routeAssessment.safe_alternate_route].filter(Boolean);
 
-    const isRouteClosed = (rt) =>
+    const isRouteAffected = (rt) =>
       Boolean(rt.passability === 'IMPASSABLE' || rt.has_confirmed_closure);
 
     const openRoutes = list
-      .filter((rt) => !isRouteClosed(rt))
+      .filter((rt) => !isRouteAffected(rt))
       .sort((a, b) => {
         if (a.id === routeAssessment.recommended_route_id) return -1;
         if (b.id === routeAssessment.recommended_route_id) return 1;
         return (a.composite_score ?? 0) - (b.composite_score ?? 0);
       });
-    const closedRoutes = list.filter((rt) => isRouteClosed(rt));
+    const affectedRoutes = list.filter((rt) => isRouteAffected(rt));
 
-    const openLabels = ['Recommended', 'Second best', 'Third best'];
-    return [
-      ...openRoutes.map((rt, idx) => ({
-        route: rt,
-        isClosed: false,
-        rankLabel:
-          idx === 0 && (rt.id === routeAssessment.recommended_route_id || openRoutes.length > 0)
-            ? 'Recommended'
-            : openLabels[idx] || `Option ${idx + 1}`,
-      })),
-      ...closedRoutes.map((rt) => ({
-        route: rt,
-        isClosed: true,
-        rankLabel: 'Closed',
-      })),
-    ];
+    const classifyPill = (rt, isAffected) => {
+      if (isAffected) return { pillText: 'Affected', pillClass: 'pill-affected' };
+      if ((rt.unknown_coverage_pct || 0) > 50) {
+        return { pillText: 'Unknown / Unverified', pillClass: 'pill-unverified' };
+      }
+      if (rt.passability === 'CAUTION') {
+        return { pillText: 'Flood exposure', pillClass: 'pill-exposure' };
+      }
+      if (rt.id === routeAssessment.recommended_route_id) {
+        return { pillText: 'Recommended', pillClass: 'pill-recommended' };
+      }
+      return { pillText: 'Alternative', pillClass: 'pill-clear' };
+    };
+
+    return [...openRoutes, ...affectedRoutes].map((rt) => {
+      const isAffected = isRouteAffected(rt);
+      const { pillText, pillClass } = classifyPill(rt, isAffected);
+      return { route: rt, isClosed: isAffected, pillText, pillClass };
+    });
   }, [routeAssessment]);
 
   const activeSelectedRoute = useMemo(() => {
@@ -411,6 +377,143 @@ export default function Map3D() {
       null
     );
   }, [routeAssessment, selectedRouteId]);
+
+  useEffect(() => {
+    isPan360Ref.current = isPan360;
+  }, [isPan360]);
+
+  // Ensure Billboard modal closes automatically if selected route is not Affected
+  useEffect(() => {
+    if (showBillboardModal && !shouldShowBillboardButton(activeSelectedRoute)) {
+      setShowBillboardModal(false);
+    }
+  }, [showBillboardModal, activeSelectedRoute]);
+
+  // Pan 360° pivot-lock controller: keeps current map centre fixed and orbits 360° on drag/touch
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || useFallback) return;
+
+    const restoreInteractions = () => {
+      try {
+        map.dragPan?.enable();
+        map.dragRotate?.enable();
+        map.doubleClickZoom?.enable();
+        map.boxZoom?.enable();
+        map.keyboard?.enable();
+        map.scrollZoom?.enable();
+        map.touchZoomRotate?.enable();
+      } catch {
+        // ignore if map already unmounted
+      }
+      pan360CenterRef.current = null;
+    };
+
+    if (!isPan360) {
+      restoreInteractions();
+      return;
+    }
+
+    const c = map.getCenter();
+    const lockedCenter = [c.lng, c.lat];
+    pan360CenterRef.current = lockedCenter;
+
+    try {
+      map.dragPan?.disable();
+      map.dragRotate?.disable();
+      map.doubleClickZoom?.disable();
+      map.boxZoom?.disable();
+      map.keyboard?.disable();
+      map.scrollZoom?.enable({ around: 'center' });
+      map.touchZoomRotate?.enable({ around: 'center' });
+    } catch {
+      // ignore if handler unavailable
+    }
+
+    const canvas = map.getCanvas();
+    const dragState = {
+      active: false,
+      moved: false,
+      pointerId: null,
+      startX: 0,
+      startY: 0,
+      startBearing: map.getBearing(),
+    };
+
+    const onPointerDown = (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      dragState.active = true;
+      dragState.moved = false;
+      dragState.pointerId = e.pointerId;
+      dragState.startX = e.clientX;
+      dragState.startY = e.clientY;
+      dragState.startBearing = map.getBearing();
+    };
+
+    const onPointerMove = (e) => {
+      if (!dragState.active || e.pointerId !== dragState.pointerId) return;
+      const dx = e.clientX - dragState.startX;
+      const dy = e.clientY - dragState.startY;
+      if (!dragState.moved && Math.hypot(dx, dy) > 4) {
+        dragState.moved = true;
+        suppressNextClickRef.current = true;
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      }
+      if (dragState.moved) {
+        const nextBearing = dragState.startBearing - dx * 0.35;
+        isInternalCameraRef.current = true;
+        map.jumpTo({ center: pan360CenterRef.current || lockedCenter, bearing: nextBearing });
+        isInternalCameraRef.current = false;
+      }
+    };
+
+    const endDrag = (e) => {
+      if (!dragState.active || e.pointerId !== dragState.pointerId) return;
+      if (dragState.moved) {
+        try {
+          canvas.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 80);
+      }
+      dragState.active = false;
+      dragState.moved = false;
+      dragState.pointerId = null;
+    };
+
+    const enforceLockedCenter = () => {
+      if (isInternalCameraRef.current || !pan360CenterRef.current) return;
+      const cur = map.getCenter();
+      const [lx, ly] = pan360CenterRef.current;
+      if (Math.abs(cur.lng - lx) > 1e-6 || Math.abs(cur.lat - ly) > 1e-6) {
+        isInternalCameraRef.current = true;
+        map.setCenter(pan360CenterRef.current);
+        isInternalCameraRef.current = false;
+      }
+    };
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+    map.on('move', enforceLockedCenter);
+
+    return () => {
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', endDrag);
+      canvas.removeEventListener('pointercancel', endDrag);
+      map.off('move', enforceLockedCenter);
+      restoreInteractions();
+    };
+  }, [isPan360, useFallback]);
 
   // Keep refs synchronized with latest state for Mapbox event listeners
   useEffect(() => {
@@ -874,26 +977,28 @@ export default function Map3D() {
         features,
       });
 
-      // Automatically adjust map bounds to comfortably fit all candidate routes and endpoints
-      try {
-        const bounds = new mapboxgl.LngLatBounds();
-        for (const rt of candidateRoutes) {
-          if (rt.coordinates) {
-            for (const c of rt.coordinates) {
-              bounds.extend(c);
+      // Automatically adjust map bounds unless Pan 360 has locked the pivot center
+      if (!isPan360Ref.current) {
+        try {
+          const bounds = new mapboxgl.LngLatBounds();
+          for (const rt of candidateRoutes) {
+            if (rt.coordinates) {
+              for (const c of rt.coordinates) {
+                bounds.extend(c);
+              }
             }
           }
-        }
-        if (orig?.coordinates) bounds.extend(orig.coordinates);
-        if (dest?.coordinates) bounds.extend(dest.coordinates);
+          if (orig?.coordinates) bounds.extend(orig.coordinates);
+          if (dest?.coordinates) bounds.extend(dest.coordinates);
 
-        map.fitBounds(bounds, {
-          padding: { top: 90, bottom: 90, left: 90, right: 360 },
-          duration: 900,
-          maxZoom: 15.2,
-        });
-      } catch {
-        // ignore if map canvas not ready
+          map.fitBounds(bounds, {
+            padding: { top: 90, bottom: 90, left: 90, right: 360 },
+            duration: 900,
+            maxZoom: 15.2,
+          });
+        } catch {
+          // ignore if map canvas not ready
+        }
       }
 
       // 4. Origin, Destination, Divergence Point, and Hazard Markers with crisp labels
@@ -979,77 +1084,73 @@ export default function Map3D() {
 
       try {
         const activeDemo = DEMO_REROUTE_SCENARIOS.find((d) => d.id === demoScenarioIdOverride);
-
-        // 1. Real road geometry (Mapbox Directions, live traffic) + live rainfall (Open-Meteo,
-        //    3x3 lattice across Bengaluru) fetched in parallel.
-        const [directionRoutes, rainSamples] = await Promise.all([
-          fetchDirectionsRoutes(customOrigin, customDest).catch(() => []),
-          fetchCityRainSamples().catch(() => []),
-        ]);
-        if (isStale()) return;
-
-        // 2. Rainfall input: DEMO scenarios use a clearly-labelled simulated storm; otherwise LIVE data.
-        const liveRain = rainfallAlongCorridor(rainSamples, customOrigin, customDest);
-        const effectiveRain = activeDemo
-          ? activeDemo.demoRainfallMmHr
-          : liveRain != null
-          ? liveRain
-          : Number(liveWeather.precipitationMm) || 0;
-        const rainfallSource = activeDemo
-          ? 'DEMO_SIMULATED_STORM'
-          : liveRain != null
-          ? 'LIVE_OPEN_METEO_GRID'
-          : 'LIVE_OPEN_METEO_POINT';
-        const cloggingPct = activeDemo ? activeDemo.demoCloggingPct : 50;
-
-        // 3. Make sure the real Mapbox Terrain-DEM is sampled (once) before building the city flood grid
-        if (!demPromiseRef.current && mapRef.current) {
-          demPromiseRef.current = sampleDemFromMap(mapRef.current).then((sampler) => {
-            if (sampler) setCityDemSampler(sampler);
-            return sampler;
-          });
-        }
-        if (demPromiseRef.current) {
-          await demPromiseRef.current;
-          if (isStale()) return;
-        }
-
-        const citySim = await runCityGridSimulationAsync({
-          rainfallMmHr: effectiveRain,
-          cloggingPercent: cloggingPct,
-          shouldAbort: isStale,
-        });
-        if (!citySim || isStale()) return;
-
-        cityRerouteSimRef.current = citySim;
-
-        const updatedHotspots = evaluateHotspotsFromGrid(citySim, BENGALURU_HOTSPOTS);
         const activeVehicle =
           VEHICLE_PROFILES[selectedVehicleTypeRef.current] || VEHICLE_PROFILES.STANDARD_CAR;
 
-        // Include DEMO / SIMULATED scenario alert only when one of the two demo scenarios is selected
-        const evaluationAlerts = activeDemo
-          ? [activeDemo.simulatedAlert, ...boardAlerts]
-          : boardAlerts;
+        let assessment;
 
-        const assessment = assessRouteOptions(customOrigin, customDest, updatedHotspots, {
-          depthGrid: citySim.depthGrid,
-          alerts: evaluationAlerts,
-          vehicleProfile: activeVehicle,
-          externalRoutes: directionRoutes,
-          simulationProvenance: {
-            rainfall_mm_hr: Number(effectiveRain.toFixed(1)),
-            clogging_pct: cloggingPct,
-            source: 'CITY_GRID_MODEL',
-            rainfall_source: rainfallSource,
-            routing_source:
-              directionRoutes.length > 0 ? 'MAPBOX_DIRECTIONS_TRAFFIC' : 'ROAD_GRAPH_APPROXIMATE',
-            terrain_source: isCityDemActive() ? 'MAPBOX_TERRAIN_DEM_V1' : 'SYNTHETIC_TERRAIN',
-            active_closures_count: evaluationAlerts.filter(
-              (a) => a.status === 'ACTIVE' && a.water_depth_cm >= 30
-            ).length,
-          },
-        });
+        if (activeDemo) {
+          // Demo Scenarios: fetch real road corridors if available, then apply clean 2-route demo fixture
+          const directionRoutes = await fetchDirectionsRoutes(customOrigin, customDest).catch(
+            () => []
+          );
+          if (isStale()) return;
+          assessment = buildDemoRouteAssessment(activeDemo, directionRoutes, activeVehicle);
+        } else {
+          // Live Mode: real Mapbox Directions + Open-Meteo 3x3 grid + DEM city flood evaluation
+          const [directionRoutes, rainSamples] = await Promise.all([
+            fetchDirectionsRoutes(customOrigin, customDest).catch(() => []),
+            fetchCityRainSamples().catch(() => []),
+          ]);
+          if (isStale()) return;
+
+          const liveRain = rainfallAlongCorridor(rainSamples, customOrigin, customDest);
+          const effectiveRain =
+            liveRain != null ? liveRain : Number(liveWeather.precipitationMm) || 0;
+          const rainfallSource =
+            liveRain != null ? 'LIVE_OPEN_METEO_GRID' : 'LIVE_OPEN_METEO_POINT';
+          const cloggingPct = 50;
+
+          if (!demPromiseRef.current && mapRef.current) {
+            demPromiseRef.current = sampleDemFromMap(mapRef.current).then((sampler) => {
+              if (sampler) setCityDemSampler(sampler);
+              return sampler;
+            });
+          }
+          if (demPromiseRef.current) {
+            await demPromiseRef.current;
+            if (isStale()) return;
+          }
+
+          const citySim = await runCityGridSimulationAsync({
+            rainfallMmHr: effectiveRain,
+            cloggingPercent: cloggingPct,
+            shouldAbort: isStale,
+          });
+          if (!citySim || isStale()) return;
+
+          cityRerouteSimRef.current = citySim;
+          const updatedHotspots = evaluateHotspotsFromGrid(citySim, BENGALURU_HOTSPOTS);
+
+          assessment = assessRouteOptions(customOrigin, customDest, updatedHotspots, {
+            depthGrid: citySim.depthGrid,
+            alerts: boardAlerts,
+            vehicleProfile: activeVehicle,
+            externalRoutes: directionRoutes,
+            simulationProvenance: {
+              rainfall_mm_hr: Number(effectiveRain.toFixed(1)),
+              clogging_pct: cloggingPct,
+              source: 'CITY_GRID_MODEL',
+              rainfall_source: rainfallSource,
+              routing_source:
+                directionRoutes.length > 0 ? 'MAPBOX_DIRECTIONS_TRAFFIC' : 'ROAD_GRAPH_APPROXIMATE',
+              terrain_source: isCityDemActive() ? 'MAPBOX_TERRAIN_DEM_V1' : 'SYNTHETIC_TERRAIN',
+              active_closures_count: boardAlerts.filter(
+                (a) => a.status === 'ACTIVE' && a.water_depth_cm >= 30
+              ).length,
+            },
+          });
+        }
 
         const autoRecommendedId =
           assessment.recommended_route_id || assessment.primary_route.id;
@@ -1105,6 +1206,7 @@ export default function Map3D() {
     rerouteRequestIdRef.current++;
     setIsRerouting(false);
     setShowBillboardModal(false);
+    setIsPan360(false);
     setIsPlaying24h(false);
     setCurrentHour(0);
     currentHourRef.current = 0;
@@ -1142,6 +1244,7 @@ export default function Map3D() {
     setCurrentHour(0);
     currentHourRef.current = 0;
     setShowBillboardModal(false);
+    setIsPan360(false);
     clearModeLayers(mapRef.current);
     block24hSeriesRef.current = null;
     setSelectedBlockBounds(null);
@@ -1163,6 +1266,7 @@ export default function Map3D() {
     setCurrentHour(0);
     currentHourRef.current = 0;
     setShowBillboardModal(false);
+    setIsPan360(false);
     clearModeLayers(mapRef.current);
     block24hSeriesRef.current = null;
     cityRerouteSimRef.current = null;
@@ -1592,6 +1696,7 @@ export default function Map3D() {
 
       // Handle Map Clicks according to activeMode ('SIMULATE' vs 'REROUTE')
       const handleMapClick = (e) => {
+        if (suppressNextClickRef.current) return;
         // Prevent map click re-selection when clicking on UI panels
         const targetEl = e.originalEvent?.target;
         if (
@@ -1651,12 +1756,14 @@ export default function Map3D() {
             spotlightSrc.setData(EMPTY_FC);
           }
 
-          mapInstance.easeTo({
-            center: newBounds.center,
-            zoom: Math.max(mapInstance.getZoom(), 15.2),
-            duration: 600,
-            essential: true,
-          });
+          if (!isPan360Ref.current) {
+            mapInstance.easeTo({
+              center: newBounds.center,
+              zoom: Math.max(mapInstance.getZoom(), 15.2),
+              duration: 600,
+              essential: true,
+            });
+          }
 
           // 8. Reset timeline start hour to 0h; simulation waits for the Run button
           setCurrentHour(0);
@@ -1725,7 +1832,7 @@ export default function Map3D() {
 
       // Handle clicking on candidate route lines directly on the map in REROUTE mode
       const handleRouteClick = (e) => {
-        if (activeModeRef.current !== 'REROUTE') return;
+        if (suppressNextClickRef.current || activeModeRef.current !== 'REROUTE') return;
         const feat = e.features?.[0];
         const routeId = feat?.properties?.id;
         if (routeId && routeId !== 'affected_hazard_section') {
@@ -1977,7 +2084,7 @@ export default function Map3D() {
     };
   }, [useFallback, viewMode, activeMode, block24hSeries, currentHour]);
 
-  // Toggle between Angled 3D View and Top-Down 3D View
+  // Toggle between Angled 3D View and Flat Top-Down 2D View
   const handleToggleView = useCallback(() => {
     const nextMode = viewMode === 'angled3D' ? 'topDown3D' : 'angled3D';
     const targetCamera = CAMERA_VIEWS[nextMode];
@@ -1986,7 +2093,7 @@ export default function Map3D() {
     if (mapRef.current && !useFallback) {
       const currentCenter = mapRef.current.getCenter();
       mapRef.current.easeTo({
-        center: [currentCenter.lng, currentCenter.lat],
+        center: pan360CenterRef.current || [currentCenter.lng, currentCenter.lat],
         zoom: targetCamera.zoom,
         pitch: targetCamera.pitch,
         bearing: targetCamera.bearing,
@@ -2156,18 +2263,31 @@ export default function Map3D() {
         </>
       )}
 
-      {/* Top-Left Core Map Controls: 3D/Top View Toggle + Locate Me */}
+      {/* Top-Left Core Map Controls: View Toggle + Pan 360 + Locate Me */}
       <div className="top-left-controls">
         <button
           type="button"
           onClick={handleToggleView}
-          className={`view-toggle-btn ${isAngled3D ? 'is-3d' : 'is-top'}`}
-          title="Toggle between Angled 3D View (pitch 55°) and Top-Down 3D View (pitch 0°)"
+          aria-pressed={isAngled3D}
+          className={`view-toggle-btn ${isAngled3D ? 'active is-3d' : 'is-top'}`}
+          title="Toggle between pitched 3D View and flat top-down 2D View"
         >
-          <span className="view-toggle-badge">{isAngled3D ? '3D' : '2D'}</span>
-          <span className="view-toggle-text">
-            {isAngled3D ? '3D View · 55°' : 'Top View · 0°'}
+          <Layers size={14} />
+          <span className="view-toggle-text">View</span>
+          <span className={`view-toggle-state ${isAngled3D ? 'on' : 'off'}`}>
+            {isAngled3D ? '3D' : '2D'}
           </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setIsPan360((prev) => !prev)}
+          aria-pressed={isPan360}
+          className={`pan360-btn ${isPan360 ? 'active' : ''}`}
+          title="Lock centre point and drag to rotate 360 degrees"
+        >
+          <RotateCw size={14} />
+          <span>Pan 360</span>
         </button>
 
         <button
@@ -2187,17 +2307,27 @@ export default function Map3D() {
         </button>
       </div>
 
-      {locateNotice && (
-        <div className="locate-notice" role="status">
-          <span>{locateNotice}</span>
-          <button
-            type="button"
-            onClick={() => setLocateNotice(null)}
-            className="locate-notice-close"
-            aria-label="Dismiss location notice"
-          >
-            <X size={12} />
-          </button>
+      {(isPan360 || locateNotice) && (
+        <div className="top-left-notices">
+          {isPan360 && (
+            <div className="pan360-hint" role="status">
+              <RotateCw size={12} />
+              <span>Drag to rotate 360° · centre locked</span>
+            </div>
+          )}
+          {locateNotice && (
+            <div className="locate-notice" role="status">
+              <span>{locateNotice}</span>
+              <button
+                type="button"
+                onClick={() => setLocateNotice(null)}
+                className="locate-notice-close"
+                aria-label="Dismiss location notice"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -2814,25 +2944,9 @@ export default function Map3D() {
 
           {routeAssessment && (
             <>
-              <div className="sim-route-cards" role="list" aria-label="Evaluated route options">
-                {rankedReroutes.map(({ route: rt, rankLabel, isClosed }) => {
+              <div className="reroute-route-list" role="list" aria-label="Evaluated route options">
+                {rankedReroutes.map(({ route: rt, isClosed, pillText, pillClass }) => {
                   const isSelected = selectedRouteId === rt.id;
-                  const isUnknownCoverage = (rt.unknown_coverage_pct || 0) > 50;
-                  const rankClass = isClosed
-                    ? 'rank-closed'
-                    : rankLabel === 'Recommended'
-                    ? 'rank-recommended'
-                    : 'rank-secondary';
-
-                  const floodStatusText = isUnknownCoverage
-                    ? `Unknown / Unverified (${rt.unknown_coverage_pct}%)`
-                    : rt.passability === 'IMPASSABLE'
-                    ? `Inundated · ${rt.max_water_depth_cm} cm`
-                    : rt.passability === 'CAUTION'
-                    ? `Caution · ${rt.max_water_depth_cm} cm`
-                    : rt.unknown_coverage_pct > 0
-                    ? `Clear (${rt.unknown_coverage_pct}% unverified)`
-                    : `Clear · ${rt.max_water_depth_cm} cm`;
 
                   return (
                     <div
@@ -2862,48 +2976,40 @@ export default function Map3D() {
                           );
                         }
                       }}
-                      className={`sim-route-card ${isSelected ? 'selected' : ''} ${
-                        isClosed ? 'is-closed' : ''
+                      className={`reroute-route-row ${isSelected ? 'selected' : ''} ${
+                        isClosed ? 'is-affected' : ''
                       }`}
                     >
-                      <div className="sim-route-card-top">
-                        <span className="sim-route-name">{rt.name}</span>
-                        <span className={`route-rank-pill ${rankClass}`}>
-                          {rankLabel}
+                      <div className="reroute-route-row-top">
+                        <span className="reroute-route-name">{rt.name}</span>
+                        <span className={`reroute-status-pill ${pillClass}`}>
+                          {pillText}
                         </span>
                       </div>
-                      <div className="sim-route-metrics">
-                        <span><strong>{rt.duration_mins} mins</strong></span>
-                        <span>&middot;</span>
-                        <span>{rt.distance_km} km</span>
-                        <span>&middot;</span>
-                        <span
-                          className={
-                            isClosed
-                              ? 'metric-closed'
-                              : isUnknownCoverage || rt.passability === 'CAUTION'
-                              ? 'metric-caution'
-                              : 'metric-clear'
-                          }
-                        >
-                          {floodStatusText}
-                        </span>
-                      </div>
+                      <div className="reroute-route-time">{rt.duration_mins} min</div>
+                      <div className="reroute-route-dist">{rt.distance_km} km</div>
                     </div>
                   );
                 })}
               </div>
 
-              {/* e) Send to Billboard Button */}
-              <button
-                type="button"
-                onClick={() => setShowBillboardModal(true)}
-                className="sim-billboard-send-btn"
-                disabled={!activeSelectedRoute}
-              >
-                <Radio size={14} />
-                <span>Send to Billboard</span>
-              </button>
+              {activeDemoScenarioId && (
+                <div className="reroute-demo-footnote">
+                  Illustrative route results, not live directions.
+                </div>
+              )}
+
+              {/* e) Send to Billboard Button — visible ONLY when the selected route is Affected */}
+              {shouldShowBillboardButton(activeSelectedRoute) && (
+                <button
+                  type="button"
+                  onClick={() => setShowBillboardModal(true)}
+                  className="sim-billboard-send-btn"
+                >
+                  <Radio size={14} />
+                  <span>Send to Billboard</span>
+                </button>
+              )}
 
               {routeAssessment.simulation_provenance && (
                 <div className="reroute-provenance-footnote">
