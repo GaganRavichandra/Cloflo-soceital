@@ -852,14 +852,16 @@ export default function Map3D() {
 
       await new Promise((resolve) => {
         let done = false;
+        let idleTimeoutId = null;
         const finish = () => {
           if (done) return;
           done = true;
+          if (idleTimeoutId) clearTimeout(idleTimeoutId);
           map.off('idle', finish);
           resolve();
         };
         map.once('idle', finish);
-        setTimeout(finish, 2600);
+        idleTimeoutId = setTimeout(finish, 2600);
       });
     }
 
@@ -2498,6 +2500,9 @@ export default function Map3D() {
       mapInstance.on('idle', handleMapIdle);
 
       return () => {
+        simulationRequestIdRef.current++;
+        rerouteRequestIdRef.current++;
+        harvestRequestIdRef.current++;
         mapInstance.off('click', handleMapClick);
         mapInstance.off('click', 'commute-routes-line', handleRouteClick);
         mapInstance.off('mouseenter', 'commute-routes-line', handleRouteMouseEnter);
@@ -3565,6 +3570,7 @@ export default function Map3D() {
                       key={rt.id}
                       role="button"
                       tabIndex={0}
+                      aria-pressed={isSelected}
                       onClick={() => {
                         setSelectedRouteId(rt.id);
                         selectedRouteIdRef.current = rt.id;

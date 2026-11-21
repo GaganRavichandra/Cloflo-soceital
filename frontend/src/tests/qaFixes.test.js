@@ -52,4 +52,19 @@ describe('QA pass regression tests', () => {
     expect(res.facilities).toEqual([]);
     expect(storage.setItem).not.toHaveBeenCalled();
   });
+
+  it('QA-3: Map3D clears Harvest idle timeout, invalidates in-flight request IDs on unmount, and marks route buttons aria-pressed', () => {
+    const src = readFileSync(resolve(process.cwd(), 'src/components/Map3D.jsx'), 'utf8');
+    expect(src).toContain('if (idleTimeoutId) clearTimeout(idleTimeoutId);');
+    expect(src).toContain('aria-pressed={isSelected}');
+
+    // Extract the unmount cleanup block inside Map3D's map initialisation effect
+    const cleanupStart = src.indexOf('      return () => {\r\n        simulationRequestIdRef.current++;');
+    const altStart = cleanupStart !== -1 ? cleanupStart : src.indexOf('      return () => {\n        simulationRequestIdRef.current++;');
+    expect(altStart).toBeGreaterThan(-1);
+    const cleanupSnippet = src.slice(altStart, altStart + 220);
+    expect(cleanupSnippet).toContain('simulationRequestIdRef.current++');
+    expect(cleanupSnippet).toContain('rerouteRequestIdRef.current++');
+    expect(cleanupSnippet).toContain('harvestRequestIdRef.current++');
+  });
 });
