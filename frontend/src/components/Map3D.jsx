@@ -2971,7 +2971,7 @@ export default function Map3D() {
             <div>
               <div className="sim-panel-title">16&times;16 Block 24h Twin</div>
               <div className="sim-panel-subtitle">
-                1 km &times; 1 km Spotlight &middot; 256 DEM Cells
+                &asymp;1.1 km &times; 1.1 km Spotlight &middot; 256 DEM Cells
               </div>
             </div>
             <span className="sim-badge">Modelled 24h</span>
@@ -2980,7 +2980,7 @@ export default function Map3D() {
           {!selectedBlockBounds && (
             <div className="sim-idle-hint">
               Click any neighborhood block on the 3D map to lock the{' '}
-              <strong>1 km &times; 1 km (16&times;16)</strong> 24-hour simulation grid.
+              <strong>&asymp;1.1 km &times; 1.1 km (16&times;16)</strong> 24-hour simulation grid.
             </div>
           )}
 
