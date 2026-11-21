@@ -40,6 +40,8 @@ export const OVERPASS_ENDPOINT = 'https://overpass-api.de/api/interpreter';
 export const OVERPASS_CACHE_KEY = 'b2w_osm_essential_services_v1';
 export const OVERPASS_CACHE_VERSION = 1;
 export const OVERPASS_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (adjustable assumption)
+// Client-side abort for a stalled Overpass request (server query timeout is 25 s) (adjustable assumption)
+export const OVERPASS_FETCH_TIMEOUT_MS = 30000;
 
 // Evidence cross-check radius against BBMP historical flood-prone locations (adjustable assumption)
 export const BBMP_AGREEMENT_RADIUS_M = 150; // adjustable assumption

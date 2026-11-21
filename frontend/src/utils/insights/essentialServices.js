@@ -4,6 +4,7 @@ import {
   OVERPASS_CACHE_KEY,
   OVERPASS_CACHE_VERSION,
   OVERPASS_CACHE_MAX_AGE_MS,
+  OVERPASS_FETCH_TIMEOUT_MS,
 } from '../../config/insightsConfig';
 
 export const SERVICE_CATEGORY_META = {
@@ -158,12 +159,17 @@ export async function fetchEssentialServices({
     };
   }
 
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const abortTimer = controller
+    ? setTimeout(() => controller.abort(), OVERPASS_FETCH_TIMEOUT_MS)
+    : null;
   try {
     const query = buildOverpassQuery(bounds || BENGALURU_BOUNDS);
     const res = await fetchImpl(OVERPASS_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
       body: `data=${encodeURIComponent(query)}`,
+      ...(controller ? { signal: controller.signal } : {}),
     });
     if (!res.ok) {
       throw new Error(`Overpass ${res.status}`);
@@ -189,8 +195,10 @@ export async function fetchEssentialServices({
       fromCache: false,
       attribution: '© OpenStreetMap contributors',
       error: 'Facility data unavailable',
-      diagnostic: err?.message || 'Network or Overpass error',
+      diagnostic: err?.name === 'AbortError' ? 'Overpass request timed out' : err?.message || 'Network or Overpass error',
     };
+  } finally {
+    if (abortTimer) clearTimeout(abortTimer);
   }
 }
 
