@@ -39,6 +39,11 @@ import {
   buildDemoRouteAssessment,
 } from '../data/demoRerouteScenarios';
 import {
+  getVehicleDisplayMinutes,
+  getVehicleShortLabel,
+} from '../utils/vehicleTravelTime';
+import { buildRouteDescription } from '../utils/routeDescription';
+import {
   generateBillboardAlert,
   identifyRouteDivergenceAndAffectedSection,
 } from '../services/billboardAlert';
@@ -227,10 +232,6 @@ export default function Map3D() {
   // Camera view state: 'angled3D' (pitch: 55, bearing: -15) | 'topDown3D' (pitch: 0, bearing: 0)
   const [viewMode, setViewMode] = useState('angled3D');
   const [isPan360, setIsPan360] = useState(false);
-  const isPan360Ref = useRef(false);
-  const pan360CenterRef = useRef(null);
-  const isInternalCameraRef = useRef(false);
-  const suppressNextClickRef = useRef(false);
   const [useFallback, setUseFallback] = useState(() => !hasValidMapboxToken());
 
   // SIMULATE Mode (Localized 16 × 16 Block 24-Hour Simulation) State
@@ -291,6 +292,7 @@ export default function Map3D() {
     selectedVehicleTypeRef.current = selectedVehicleType;
   }, [selectedVehicleType]);
   const [showBillboardModal, setShowBillboardModal] = useState(false);
+  const lastDirectionsCacheRef = useRef({ key: null, routes: [] });
   const [activeDemoScenarioId, setActiveDemoScenarioId] = useState('demo_scenario_1');
   const activeDemoScenarioIdRef = useRef('demo_scenario_1');
   const [rerouteNotification, setRerouteNotification] = useState(null);
@@ -378,10 +380,6 @@ export default function Map3D() {
     );
   }, [routeAssessment, selectedRouteId]);
 
-  useEffect(() => {
-    isPan360Ref.current = isPan360;
-  }, [isPan360]);
-
   // Ensure Billboard modal closes automatically if selected route is not Affected
   useEffect(() => {
     if (showBillboardModal && !shouldShowBillboardButton(activeSelectedRoute)) {
@@ -389,130 +387,23 @@ export default function Map3D() {
     }
   }, [showBillboardModal, activeSelectedRoute]);
 
-  // Pan 360° pivot-lock controller: keeps current map centre fixed and orbits 360° on drag/touch
+  // Keep Mapbox native panning + built-in mouse/touch 360° rotation enabled (normal behaviour + Pan 360)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || useFallback) return;
 
-    const restoreInteractions = () => {
-      try {
-        map.dragPan?.enable();
-        map.dragRotate?.enable();
-        map.doubleClickZoom?.enable();
-        map.boxZoom?.enable();
-        map.keyboard?.enable();
-        map.scrollZoom?.enable();
-        map.touchZoomRotate?.enable();
-      } catch {
-        // ignore if map already unmounted
-      }
-      pan360CenterRef.current = null;
-    };
-
-    if (!isPan360) {
-      restoreInteractions();
-      return;
-    }
-
-    const c = map.getCenter();
-    const lockedCenter = [c.lng, c.lat];
-    pan360CenterRef.current = lockedCenter;
-
     try {
-      map.dragPan?.disable();
-      map.dragRotate?.disable();
-      map.doubleClickZoom?.disable();
-      map.boxZoom?.disable();
-      map.keyboard?.disable();
-      map.scrollZoom?.enable({ around: 'center' });
-      map.touchZoomRotate?.enable({ around: 'center' });
+      map.dragPan?.enable();
+      map.dragRotate?.enable();
+      map.doubleClickZoom?.enable();
+      map.boxZoom?.enable();
+      map.keyboard?.enable();
+      map.scrollZoom?.enable();
+      map.touchZoomRotate?.enable();
+      map.touchZoomRotate?.enableRotation?.();
     } catch {
-      // ignore if handler unavailable
+      // ignore if map not ready
     }
-
-    const canvas = map.getCanvas();
-    const dragState = {
-      active: false,
-      moved: false,
-      pointerId: null,
-      startX: 0,
-      startY: 0,
-      startBearing: map.getBearing(),
-    };
-
-    const onPointerDown = (e) => {
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      dragState.active = true;
-      dragState.moved = false;
-      dragState.pointerId = e.pointerId;
-      dragState.startX = e.clientX;
-      dragState.startY = e.clientY;
-      dragState.startBearing = map.getBearing();
-    };
-
-    const onPointerMove = (e) => {
-      if (!dragState.active || e.pointerId !== dragState.pointerId) return;
-      const dx = e.clientX - dragState.startX;
-      const dy = e.clientY - dragState.startY;
-      if (!dragState.moved && Math.hypot(dx, dy) > 4) {
-        dragState.moved = true;
-        suppressNextClickRef.current = true;
-        try {
-          canvas.setPointerCapture(e.pointerId);
-        } catch {
-          // ignore
-        }
-      }
-      if (dragState.moved) {
-        const nextBearing = dragState.startBearing - dx * 0.35;
-        isInternalCameraRef.current = true;
-        map.jumpTo({ center: pan360CenterRef.current || lockedCenter, bearing: nextBearing });
-        isInternalCameraRef.current = false;
-      }
-    };
-
-    const endDrag = (e) => {
-      if (!dragState.active || e.pointerId !== dragState.pointerId) return;
-      if (dragState.moved) {
-        try {
-          canvas.releasePointerCapture(e.pointerId);
-        } catch {
-          // ignore
-        }
-        setTimeout(() => {
-          suppressNextClickRef.current = false;
-        }, 80);
-      }
-      dragState.active = false;
-      dragState.moved = false;
-      dragState.pointerId = null;
-    };
-
-    const enforceLockedCenter = () => {
-      if (isInternalCameraRef.current || !pan360CenterRef.current) return;
-      const cur = map.getCenter();
-      const [lx, ly] = pan360CenterRef.current;
-      if (Math.abs(cur.lng - lx) > 1e-6 || Math.abs(cur.lat - ly) > 1e-6) {
-        isInternalCameraRef.current = true;
-        map.setCenter(pan360CenterRef.current);
-        isInternalCameraRef.current = false;
-      }
-    };
-
-    canvas.addEventListener('pointerdown', onPointerDown);
-    canvas.addEventListener('pointermove', onPointerMove);
-    canvas.addEventListener('pointerup', endDrag);
-    canvas.addEventListener('pointercancel', endDrag);
-    map.on('move', enforceLockedCenter);
-
-    return () => {
-      canvas.removeEventListener('pointerdown', onPointerDown);
-      canvas.removeEventListener('pointermove', onPointerMove);
-      canvas.removeEventListener('pointerup', endDrag);
-      canvas.removeEventListener('pointercancel', endDrag);
-      map.off('move', enforceLockedCenter);
-      restoreInteractions();
-    };
   }, [isPan360, useFallback]);
 
   // Keep refs synchronized with latest state for Mapbox event listeners
@@ -977,28 +868,26 @@ export default function Map3D() {
         features,
       });
 
-      // Automatically adjust map bounds unless Pan 360 has locked the pivot center
-      if (!isPan360Ref.current) {
-        try {
-          const bounds = new mapboxgl.LngLatBounds();
-          for (const rt of candidateRoutes) {
-            if (rt.coordinates) {
-              for (const c of rt.coordinates) {
-                bounds.extend(c);
-              }
+      // Automatically adjust map bounds so complete routes & endpoints remain visible
+      try {
+        const bounds = new mapboxgl.LngLatBounds();
+        for (const rt of candidateRoutes) {
+          if (rt.coordinates) {
+            for (const c of rt.coordinates) {
+              bounds.extend(c);
             }
           }
-          if (orig?.coordinates) bounds.extend(orig.coordinates);
-          if (dest?.coordinates) bounds.extend(dest.coordinates);
-
-          map.fitBounds(bounds, {
-            padding: { top: 90, bottom: 90, left: 90, right: 360 },
-            duration: 900,
-            maxZoom: 15.2,
-          });
-        } catch {
-          // ignore if map canvas not ready
         }
+        if (orig?.coordinates) bounds.extend(orig.coordinates);
+        if (dest?.coordinates) bounds.extend(dest.coordinates);
+
+        map.fitBounds(bounds, {
+          padding: { top: 90, bottom: 90, left: 90, right: 360 },
+          duration: 900,
+          maxZoom: 15.2,
+        });
+      } catch {
+        // ignore if map canvas not ready
       }
 
       // 4. Origin, Destination, Divergence Point, and Hazard Markers with crisp labels
@@ -1087,19 +976,32 @@ export default function Map3D() {
         const activeVehicle =
           VEHICLE_PROFILES[selectedVehicleTypeRef.current] || VEHICLE_PROFILES.STANDARD_CAR;
 
+        const corridorKey = `${customOrigin.coordinates[0].toFixed(5)},${customOrigin.coordinates[1].toFixed(5)}|${customDest.coordinates[0].toFixed(5)},${customDest.coordinates[1].toFixed(5)}`;
+        const getCachedOrFetchDirections = async () => {
+          if (
+            lastDirectionsCacheRef.current.key === corridorKey &&
+            lastDirectionsCacheRef.current.fetched
+          ) {
+            return lastDirectionsCacheRef.current.routes;
+          }
+          const routes = await fetchDirectionsRoutes(customOrigin, customDest).catch(() => []);
+          if (!isStale()) {
+            lastDirectionsCacheRef.current = { key: corridorKey, routes, fetched: true };
+          }
+          return routes;
+        };
+
         let assessment;
 
         if (activeDemo) {
-          // Demo Scenarios: fetch real road corridors if available, then apply clean 2-route demo fixture
-          const directionRoutes = await fetchDirectionsRoutes(customOrigin, customDest).catch(
-            () => []
-          );
+          // Demo Scenarios: reuse cached or real road corridors, then apply clean 2-route demo fixture
+          const directionRoutes = await getCachedOrFetchDirections();
           if (isStale()) return;
           assessment = buildDemoRouteAssessment(activeDemo, directionRoutes, activeVehicle);
         } else {
-          // Live Mode: real Mapbox Directions + Open-Meteo 3x3 grid + DEM city flood evaluation
+          // Live Mode: real Mapbox Directions (cached per O/D pair) + Open-Meteo 3x3 grid + DEM city flood evaluation
           const [directionRoutes, rainSamples] = await Promise.all([
-            fetchDirectionsRoutes(customOrigin, customDest).catch(() => []),
+            getCachedOrFetchDirections(),
             fetchCityRainSamples().catch(() => []),
           ]);
           if (isStale()) return;
@@ -1696,14 +1598,13 @@ export default function Map3D() {
 
       // Handle Map Clicks according to activeMode ('SIMULATE' vs 'REROUTE')
       const handleMapClick = (e) => {
-        if (suppressNextClickRef.current) return;
-        // Prevent map click re-selection when clicking on UI panels
+        // Prevent map click re-selection when clicking on UI panels or controls
         const targetEl = e.originalEvent?.target;
         if (
           targetEl &&
           targetEl.closest &&
           targetEl.closest(
-            '.sim-panel, .timeline-dock, .reroute-panel, .awareness-board, .map-controls-panel, .mode-toggle-banner'
+            '.sim-panel, .timeline-dock, .reroute-panel, .awareness-board, .map-controls-panel, .mode-toggle-banner, .top-left-controls, .top-left-notices, .auth-session-pill'
           )
         ) {
           return;
@@ -1756,14 +1657,12 @@ export default function Map3D() {
             spotlightSrc.setData(EMPTY_FC);
           }
 
-          if (!isPan360Ref.current) {
-            mapInstance.easeTo({
-              center: newBounds.center,
-              zoom: Math.max(mapInstance.getZoom(), 15.2),
-              duration: 600,
-              essential: true,
-            });
-          }
+          mapInstance.easeTo({
+            center: newBounds.center,
+            zoom: Math.max(mapInstance.getZoom(), 15.2),
+            duration: 600,
+            essential: true,
+          });
 
           // 8. Reset timeline start hour to 0h; simulation waits for the Run button
           setCurrentHour(0);
@@ -1832,7 +1731,7 @@ export default function Map3D() {
 
       // Handle clicking on candidate route lines directly on the map in REROUTE mode
       const handleRouteClick = (e) => {
-        if (suppressNextClickRef.current || activeModeRef.current !== 'REROUTE') return;
+        if (activeModeRef.current !== 'REROUTE') return;
         const feat = e.features?.[0];
         const routeId = feat?.properties?.id;
         if (routeId && routeId !== 'affected_hazard_section') {
@@ -2093,7 +1992,7 @@ export default function Map3D() {
     if (mapRef.current && !useFallback) {
       const currentCenter = mapRef.current.getCenter();
       mapRef.current.easeTo({
-        center: pan360CenterRef.current || [currentCenter.lng, currentCenter.lat],
+        center: [currentCenter.lng, currentCenter.lat],
         zoom: targetCamera.zoom,
         pitch: targetCamera.pitch,
         bearing: targetCamera.bearing,
@@ -2137,7 +2036,7 @@ export default function Map3D() {
         if (map && !useFallback) {
           if (!userLocationPopupRef.current) {
             userLocationPopupRef.current = new mapboxgl.Popup({
-              offset: 18,
+              offset: [0, -36],
               closeButton: true,
               closeOnClick: false,
             });
@@ -2148,15 +2047,34 @@ export default function Map3D() {
 
           if (!userLocationMarkerRef.current) {
             const el = document.createElement('div');
-            el.className = 'user-location-pin';
+            el.className = 'user-location-pin-svg';
             el.setAttribute('aria-label', 'Your location');
-            const core = document.createElement('span');
-            core.className = 'user-location-pin-core';
-            el.appendChild(core);
+            const svgNS = 'http://www.w3.org/2000/svg';
+            const svg = document.createElementNS(svgNS, 'svg');
+            svg.setAttribute('width', '30');
+            svg.setAttribute('height', '40');
+            svg.setAttribute('viewBox', '0 0 30 40');
+            svg.setAttribute('aria-hidden', 'true');
+            const pinPath = document.createElementNS(svgNS, 'path');
+            pinPath.setAttribute(
+              'd',
+              'M15 1.5C7.82 1.5 2 7.32 2 14.5C2 23.65 15 38.5 15 38.5C15 38.5 28 23.65 28 14.5C28 7.32 22.18 1.5 15 1.5Z'
+            );
+            pinPath.setAttribute('fill', '#EA4335');
+            pinPath.setAttribute('stroke', '#B31412');
+            pinPath.setAttribute('stroke-width', '1.25');
+            const pinHole = document.createElementNS(svgNS, 'circle');
+            pinHole.setAttribute('cx', '15');
+            pinHole.setAttribute('cy', '14.5');
+            pinHole.setAttribute('r', '5.2');
+            pinHole.setAttribute('fill', '#FFFFFF');
+            svg.appendChild(pinPath);
+            svg.appendChild(pinHole);
+            el.appendChild(svg);
 
             userLocationMarkerRef.current = new mapboxgl.Marker({
               element: el,
-              anchor: 'center',
+              anchor: 'bottom',
             })
               .setLngLat([lng, lat])
               .setPopup(userLocationPopupRef.current)
@@ -2284,7 +2202,7 @@ export default function Map3D() {
           onClick={() => setIsPan360((prev) => !prev)}
           aria-pressed={isPan360}
           className={`pan360-btn ${isPan360 ? 'active' : ''}`}
-          title="Lock centre point and drag to rotate 360 degrees"
+          title="Pan freely in any direction and rotate 360 degrees around the current centre"
         >
           <RotateCw size={14} />
           <span>Pan 360</span>
@@ -2312,7 +2230,7 @@ export default function Map3D() {
           {isPan360 && (
             <div className="pan360-hint" role="status">
               <RotateCw size={12} />
-              <span>Drag to rotate 360° · centre locked</span>
+              <span>Drag to pan, right-click drag (or Ctrl + drag) to rotate</span>
             </div>
           )}
           {locateNotice && (
@@ -2352,8 +2270,10 @@ export default function Map3D() {
             type="button"
             onClick={handleExitToIdle}
             className="mode-exit-pill"
+            aria-label={activeMode === 'SIMULATE' ? 'Exit simulation' : 'Exit Reroute'}
+            title={activeMode === 'SIMULATE' ? 'Exit simulation' : 'Exit Reroute'}
           >
-            {activeMode === 'SIMULATE' ? 'Exit Block View' : 'Exit Reroute'}
+            {activeMode === 'SIMULATE' ? 'Exit simulation' : 'Exit Reroute'}
           </button>
         )}
       </div>
@@ -2944,9 +2864,23 @@ export default function Map3D() {
 
           {routeAssessment && (
             <>
+              <div className="reroute-time-caption">
+                Times estimated for {getVehicleShortLabel(selectedVehicleType)}
+              </div>
+
               <div className="reroute-route-list" role="list" aria-label="Evaluated route options">
                 {rankedReroutes.map(({ route: rt, isClosed, pillText, pillClass }) => {
                   const isSelected = selectedRouteId === rt.id;
+                  const displayMins = getVehicleDisplayMinutes(
+                    rt.duration_mins,
+                    selectedVehicleType
+                  );
+                  const routeDesc = buildRouteDescription({
+                    route: rt,
+                    allRoutes: rankedReroutes.map((item) => item.route),
+                    recommendedRouteId: routeAssessment.recommended_route_id,
+                    vehicleTypeId: selectedVehicleType,
+                  });
 
                   return (
                     <div
@@ -2986,8 +2920,9 @@ export default function Map3D() {
                           {pillText}
                         </span>
                       </div>
-                      <div className="reroute-route-time">{rt.duration_mins} min</div>
+                      <div className="reroute-route-time">{displayMins} min</div>
                       <div className="reroute-route-dist">{rt.distance_km} km</div>
+                      {routeDesc && <div className="reroute-route-desc">{routeDesc}</div>}
                     </div>
                   );
                 })}

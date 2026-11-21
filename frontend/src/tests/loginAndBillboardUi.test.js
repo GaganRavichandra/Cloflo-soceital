@@ -1,14 +1,20 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+
+vi.mock('../lib/supabase', () => ({
+  isSupabaseConfigured: false,
+  supabase: null,
+}));
+
 import LoginPage from '../components/auth/LoginPage';
 import App from '../App';
 import {
   signIn,
   signUp,
   continueAsGuest,
-  AUTH_COMING_SOON_MESSAGE,
   EMPTY_CREDENTIALS_MESSAGE,
+  INVALID_EMAIL_MESSAGE,
 } from '../services/authPlaceholder';
 import BillboardAlertPanel, {
   shouldShowBillboardButton,
@@ -18,16 +24,18 @@ import {
   buildDemoRouteAssessment,
 } from '../data/demoRerouteScenarios';
 
-describe('Login Gate & Auth Placeholder', () => {
+describe('Login Gate & Auth Service', () => {
   it('renders login page controls top-to-bottom without mounting the map', () => {
     const html = renderToStaticMarkup(React.createElement(LoginPage, { onContinueAsGuest: () => {} }));
     expect(html).toContain('Bengaluru Urban Flood Digital Twin');
-    expect(html).toContain('Username');
+    expect(html).toContain('Email');
+    expect(html).toContain('type="email"');
     expect(html).toContain('Password');
     expect(html).toContain('type="password"');
     expect(html).toContain('Log in');
     expect(html).toContain('Sign up');
     expect(html).toContain('Guest');
+    expect(html).not.toContain('Username (optional)');
     expect(html).not.toContain('map-viewport');
   });
 
@@ -37,26 +45,26 @@ describe('Login Gate & Auth Placeholder', () => {
     expect(html).not.toContain('map-viewport');
   });
 
-  it('validates empty fields and returns non-error coming-soon notices', () => {
-    expect(signIn('', '')).toEqual({
+  it('validates empty fields and email format without hitting Supabase, and allows Guest entry', async () => {
+    expect(await signIn('', '')).toEqual({
       ok: false,
       status: 'validation_error',
       message: EMPTY_CREDENTIALS_MESSAGE,
     });
-    expect(signUp('  ', 'secret')).toEqual({
+    expect(await signUp('  ', 'secret12')).toEqual({
       ok: false,
       status: 'validation_error',
       message: EMPTY_CREDENTIALS_MESSAGE,
     });
-    expect(signIn('planner', 'secret')).toEqual({
+    expect(await signIn('not-an-email', 'secret12')).toEqual({
       ok: false,
-      status: 'not_implemented',
-      message: AUTH_COMING_SOON_MESSAGE,
+      status: 'validation_error',
+      message: INVALID_EMAIL_MESSAGE,
     });
-    expect(signUp('planner', 'secret')).toEqual({
+    expect(await signUp('not-an-email', 'secret12', 'planner')).toEqual({
       ok: false,
-      status: 'not_implemented',
-      message: AUTH_COMING_SOON_MESSAGE,
+      status: 'validation_error',
+      message: INVALID_EMAIL_MESSAGE,
     });
     expect(continueAsGuest()).toEqual({ ok: true, mode: 'guest' });
   });

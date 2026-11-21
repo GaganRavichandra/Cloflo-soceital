@@ -1,13 +1,14 @@
 import { createClient, SupabaseClient, User } from '@supabase/supabase-js';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
+const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
 export const isSupabaseConfigured = Boolean(
   supabaseUrl &&
   supabaseAnonKey &&
   !supabaseUrl.includes('your-project') &&
-  !supabaseAnonKey.includes('eyJhbGciOi...')
+  !supabaseAnonKey.includes('eyJhbGciOi...') &&
+  !supabaseAnonKey.includes('your_supabase_publishable_key_here')
 );
 
 export const supabase: SupabaseClient | null = isSupabaseConfigured
@@ -15,6 +16,7 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
       auth: {
         persistSession: true,
         autoRefreshToken: true,
+        detectSessionInUrl: true,
       },
       realtime: {
         params: {

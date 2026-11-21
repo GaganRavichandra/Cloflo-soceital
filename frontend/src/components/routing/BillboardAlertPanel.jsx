@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import { ShieldAlert, Radio, Car, X } from 'lucide-react';
+import { getVehicleDisplayMinutes } from '../../utils/vehicleTravelTime';
 
 /**
  * Show the "Send to Billboard" control ONLY when the currently selected route
@@ -145,7 +146,7 @@ export default function BillboardAlertPanel({
               <span className="vms-detail-label">SELECTED ROUTE</span>
               <span className="vms-detail-val">
                 {selectedRoute.name} ({selectedRoute.distance_km} km &middot;{' '}
-                {selectedRoute.duration_mins} min)
+                {getVehicleDisplayMinutes(selectedRoute.duration_mins, vehicleProfile?.id)} min)
               </span>
             </div>
 
@@ -186,7 +187,8 @@ export default function BillboardAlertPanel({
             {clearAlternative && (
               <div className="sim-vms-matrix-line sim-vms-line-alt">
                 [SUGGESTED DIVERSION]: {clearAlternative.name.toUpperCase()} &middot;{' '}
-                {clearAlternative.distance_km} KM &middot; {clearAlternative.duration_mins} MIN
+                {clearAlternative.distance_km} KM &middot;{' '}
+                {getVehicleDisplayMinutes(clearAlternative.duration_mins, vehicleProfile?.id)} MIN
               </div>
             )}
           </div>
