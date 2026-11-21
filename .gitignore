@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Production build outputs
+dist/
+build/
+.output/
+
+# Environment variables (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editor and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Supabase local state
+.supabase/
+
+# Raw geospatial archives & large source files (normalized modules live in frontend/src/data/ & backend/supabase/)
+*.zip
+*.kml
+*.kmz
+*.pdf
+raw_data/
