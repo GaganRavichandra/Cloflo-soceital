@@ -1603,9 +1603,20 @@ body,
   text-overflow: ellipsis;
 }
 
-.sim-suggestion-item:hover {
+.sim-suggestion-item:hover,
+.sim-suggestion-item.is-active {
   background: rgba(10, 132, 255, 0.16);
   color: var(--text-primary);
+}
+
+.sim-suggestions-state {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  padding: 4px 6px;
+}
+
+.sim-suggestions-error {
+  color: #FCA5A5;
 }
 
 .sim-advisory-box {

@@ -45,7 +45,14 @@ export const CAMERA_VIEWS = {
 };
 
 export const SEARCH_RESULT_ZOOM = 16;
-export const SEARCH_DEBOUNCE_MS = 250;
+// LocationIQ free-tier limit is 2 req/sec; >=550ms debounce + AbortController prevents 429 bursts.
+export const SEARCH_DEBOUNCE_MS = 550;
+export const SEARCH_REQUEST_TIMEOUT_MS = 6000;
+export const SEARCH_RETRY_BACKOFF_MS = 650;
+export const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+export const SEARCH_MAX_RESULTS = 5;
+// Canonical SW-to-NE viewbox (min_lon,min_lat,max_lon,max_lat) biasing Greater Bengaluru results.
+export const SEARCH_VIEWBOX = '77.40,12.75,77.85,13.20';
 export const CONTROL_STACK_ZOOM_IDLE_MS = 1800;
 
 // Geolocation ("Locate Me") refinement & accuracy thresholds (adjustable assumptions)
@@ -85,7 +92,7 @@ export async function searchLocationIQ(query, options = {}) {
     format: 'json',
     limit: String(options.limit || 5),
     countrycodes: options.countrycodes || 'in',
-    viewbox: options.viewbox || '77.45,13.15,77.80,12.80',
+    viewbox: options.viewbox || SEARCH_VIEWBOX,
   });
   const response = await fetch(`${LOCATIONIQ_CONFIG.baseUrl}/search?${params.toString()}`);
   if (!response.ok) {

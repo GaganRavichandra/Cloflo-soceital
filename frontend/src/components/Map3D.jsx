@@ -16,6 +16,7 @@ import {
   MAPBOX_CONFIG,
   CAMERA_VIEWS,
   SEARCH_RESULT_ZOOM,
+  SEARCH_DEBOUNCE_MS,
   LOCATE_TIMEOUT_MS,
   LOCATE_REFINE_WINDOW_MS,
   LOCATE_TARGET_ACCURACY_M,
@@ -28,7 +29,7 @@ import { BENGALURU_BOUNDS } from '../config/insightsConfig';
 import { BENGALURU_HOTSPOTS } from '../config/bengaluruHotspots';
 import { BENGALURU_FLOOD_LOCATIONS } from '../data/bengaluruFloodLocations';
 import { getStormDrainsByHierarchy } from '../data/bengaluruStormDrains';
-import { searchPlaces } from '../services/locationiq';
+import { searchPlacesDetailed } from '../services/locationiq';
 import { fetchAwarenessAlerts, submitAlertReport } from '../services/awarenessBoard';
 import { fetchDirectionsRoutes } from '../services/directionsClient';
 import { fetchCityRainSamples, rainfallAlongCorridor } from '../services/liveRainfall';
@@ -71,7 +72,7 @@ import {
 import BlockAnalysisCard from './simulation/BlockAnalysisCard';
 import HarvestPanel from './harvest/HarvestPanel';
 import MapControlStack from './map/MapControlStack';
-import MapSearchBar from './map/MapSearchBar';
+import MapSearchBar, { computeNextHighlightIndex } from './map/MapSearchBar';
 import {
   HARVEST_QUERY_ZOOM,
   RWH_DEFAULT_PRECIP_MM,
@@ -725,6 +726,32 @@ export default function Map3D() {
   const [destQuery, setDestQuery] = useState(PRESET_CORRIDORS[0].destination.name);
   const [originSuggestions, setOriginSuggestions] = useState([]);
   const [destSuggestions, setDestSuggestions] = useState([]);
+  const [originSearchMeta, setOriginSearchMeta] = useState({
+    isLoading: false,
+    error: null,
+    hasSearched: false,
+    activeIdx: -1,
+    isOpen: false,
+  });
+  const [destSearchMeta, setDestSearchMeta] = useState({
+    isLoading: false,
+    error: null,
+    hasSearched: false,
+    activeIdx: -1,
+    isOpen: false,
+  });
+  const originSearchControlRef = useRef({
+    timerId: null,
+    abortController: null,
+    reqId: 0,
+    isComposing: false,
+  });
+  const destSearchControlRef = useRef({
+    timerId: null,
+    abortController: null,
+    reqId: 0,
+    isComposing: false,
+  });
   const [mapClickTarget, setMapClickTarget] = useState(null); // null | 'origin' | 'destination'
   const mapClickTargetRef = useRef(null);
   const [routeAssessment, setRouteAssessment] = useState(null);
@@ -1737,6 +1764,8 @@ export default function Map3D() {
     simulationRequestIdRef.current++;
     rerouteRequestIdRef.current++;
     harvestRequestIdRef.current++;
+    cancelRerouteInputSearch(originSearchControlRef);
+    cancelRerouteInputSearch(destSearchControlRef);
     setIsRerouting(false);
     setShowBillboardModal(false);
     setIsPan360(false);
@@ -1877,14 +1906,18 @@ export default function Map3D() {
     setRouteAssessment(null);
     setMapClickTarget(null);
     resetHarvestState();
+    cancelRerouteInputSearch(originSearchControlRef);
+    cancelRerouteInputSearch(destSearchControlRef);
     activeModeRef.current = 'HARVEST';
     setActiveMode('HARVEST');
-  }, [resetHarvestState]);
+  }, [resetHarvestState, cancelRerouteInputSearch]);
 
   const handleExitToIdle = useCallback(() => {
     simulationRequestIdRef.current++;
     rerouteRequestIdRef.current++;
     harvestRequestIdRef.current++;
+    cancelRerouteInputSearch(originSearchControlRef);
+    cancelRerouteInputSearch(destSearchControlRef);
     setIsPlaying24h(false);
     setCurrentHour(0);
     currentHourRef.current = 0;
@@ -2504,6 +2537,8 @@ export default function Map3D() {
         simulationRequestIdRef.current++;
         rerouteRequestIdRef.current++;
         harvestRequestIdRef.current++;
+        cancelRerouteInputSearch(originSearchControlRef);
+        cancelRerouteInputSearch(destSearchControlRef);
         mapInstance.off('click', handleMapClick);
         mapInstance.off('click', 'commute-routes-line', handleRouteClick);
         mapInstance.off('mouseenter', 'commute-routes-line', handleRouteMouseEnter);
@@ -2547,26 +2582,237 @@ export default function Map3D() {
     }
   }, [activeMode, showRerouteDrains, showRerouteHotspots]);
 
-  // LocationIQ Autocomplete Handlers for REROUTE Mode
-  const handleOriginSearchChange = async (val) => {
-    setOriginQuery(val);
-    if (val.trim().length >= 2) {
-      const results = await searchPlaces(val);
-      setOriginSuggestions(results);
-    } else {
-      setOriginSuggestions([]);
+  // Shared debounced / AbortController-cancelled LocationIQ Autocomplete for REROUTE Origin & Destination
+  const cancelRerouteInputSearch = useCallback((ctrlRef) => {
+    const ctrl = ctrlRef?.current;
+    if (!ctrl) return;
+    if (ctrl.timerId) {
+      clearTimeout(ctrl.timerId);
+      ctrl.timerId = null;
     }
+    ctrl.abortController?.abort();
+    ctrl.abortController = null;
+    ctrl.reqId += 1;
+  }, []);
+
+  useEffect(() => () => {
+    cancelRerouteInputSearch(originSearchControlRef);
+    cancelRerouteInputSearch(destSearchControlRef);
+  }, [cancelRerouteInputSearch]);
+
+  const triggerRerouteAutocomplete = useCallback(
+    (val, ctrlRef, setQueryFn, setSuggestionsFn, setMetaFn) => {
+      setQueryFn(val);
+      const ctrl = ctrlRef.current;
+      if (ctrl.isComposing) return;
+
+      cancelRerouteInputSearch(ctrlRef);
+      const trimmed = val.trim();
+      if (trimmed.length < 2) {
+        setSuggestionsFn([]);
+        setMetaFn({
+          isLoading: false,
+          error: null,
+          hasSearched: false,
+          activeIdx: -1,
+          isOpen: false,
+        });
+        return;
+      }
+
+      const reqId = ++ctrl.reqId;
+      setMetaFn({
+        isLoading: true,
+        error: null,
+        hasSearched: false,
+        activeIdx: -1,
+        isOpen: true,
+      });
+
+      ctrl.timerId = setTimeout(async () => {
+        ctrl.timerId = null;
+        const controller = new AbortController();
+        ctrl.abortController = controller;
+        try {
+          const out = await searchPlacesDetailed(trimmed, { signal: controller.signal });
+          if (reqId !== ctrl.reqId) return;
+          setSuggestionsFn(out.results || []);
+          setMetaFn({
+            isLoading: false,
+            error: out.error || null,
+            hasSearched: true,
+            activeIdx: -1,
+            isOpen: true,
+          });
+        } catch (err) {
+          if (err?.name === 'AbortError' || reqId !== ctrl.reqId) return;
+          setSuggestionsFn([]);
+          setMetaFn({
+            isLoading: false,
+            error: 'Search is temporarily unavailable.',
+            hasSearched: true,
+            activeIdx: -1,
+            isOpen: true,
+          });
+        }
+      }, SEARCH_DEBOUNCE_MS);
+    },
+    [cancelRerouteInputSearch]
+  );
+
+  const handleOriginSearchChange = (val) => {
+    triggerRerouteAutocomplete(
+      val,
+      originSearchControlRef,
+      setOriginQuery,
+      setOriginSuggestions,
+      setOriginSearchMeta
+    );
   };
 
-  const handleDestSearchChange = async (val) => {
-    setDestQuery(val);
-    if (val.trim().length >= 2) {
-      const results = await searchPlaces(val);
-      setDestSuggestions(results);
-    } else {
-      setDestSuggestions([]);
-    }
+  const handleDestSearchChange = (val) => {
+    triggerRerouteAutocomplete(
+      val,
+      destSearchControlRef,
+      setDestQuery,
+      setDestSuggestions,
+      setDestSearchMeta
+    );
   };
+
+  const applyReroutePlaceSelection = useCallback(
+    (which, s) => {
+      if (!s) return;
+      const picked = { name: s.name, coordinates: s.coordinates };
+      setActiveDemoScenarioId(null);
+      activeDemoScenarioIdRef.current = null;
+      if (which === 'origin') {
+        cancelRerouteInputSearch(originSearchControlRef);
+        setOrigin(picked);
+        originRef.current = picked;
+        setOriginQuery(s.name);
+        setOriginSuggestions([]);
+        setOriginSearchMeta({
+          isLoading: false,
+          error: null,
+          hasSearched: false,
+          activeIdx: -1,
+          isOpen: false,
+        });
+        executeRerouteEvaluation(picked, destinationRef.current || destination, null);
+      } else {
+        cancelRerouteInputSearch(destSearchControlRef);
+        setDestination(picked);
+        destinationRef.current = picked;
+        setDestQuery(s.name);
+        setDestSuggestions([]);
+        setDestSearchMeta({
+          isLoading: false,
+          error: null,
+          hasSearched: false,
+          activeIdx: -1,
+          isOpen: false,
+        });
+        executeRerouteEvaluation(originRef.current || origin, picked, null);
+      }
+    },
+    [cancelRerouteInputSearch, executeRerouteEvaluation, origin, destination]
+  );
+
+  const handleRerouteInputKeyDown = useCallback(
+    async (e, which) => {
+      const isOrigin = which === 'origin';
+      const ctrlRef = isOrigin ? originSearchControlRef : destSearchControlRef;
+      if (ctrlRef.current.isComposing) return;
+
+      const suggestions = isOrigin ? originSuggestions : destSuggestions;
+      const meta = isOrigin ? originSearchMeta : destSearchMeta;
+      const setMeta = isOrigin ? setOriginSearchMeta : setDestSearchMeta;
+      const setSuggestions = isOrigin ? setOriginSuggestions : setDestSuggestions;
+      const queryText = isOrigin ? originQuery : destQuery;
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (suggestions.length > 0) {
+          setMeta((prev) => ({
+            ...prev,
+            isOpen: true,
+            activeIdx: computeNextHighlightIndex(e.key, prev.activeIdx, suggestions.length),
+          }));
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMeta((prev) => ({ ...prev, isOpen: false, activeIdx: -1 }));
+        return;
+      }
+
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (meta.activeIdx >= 0 && suggestions[meta.activeIdx]) {
+          applyReroutePlaceSelection(which, suggestions[meta.activeIdx]);
+          return;
+        }
+        if (suggestions.length > 0) {
+          applyReroutePlaceSelection(which, suggestions[0]);
+          return;
+        }
+        const trimmed = queryText.trim();
+        if (trimmed.length < 2) return;
+
+        cancelRerouteInputSearch(ctrlRef);
+        const controller = new AbortController();
+        ctrlRef.current.abortController = controller;
+        const reqId = ctrlRef.current.reqId;
+        setMeta({
+          isLoading: true,
+          error: null,
+          hasSearched: false,
+          activeIdx: -1,
+          isOpen: true,
+        });
+        try {
+          const out = await searchPlacesDetailed(trimmed, { signal: controller.signal });
+          if (reqId !== ctrlRef.current.reqId) return;
+          const results = out.results || [];
+          if (results.length > 0 && !out.error) {
+            applyReroutePlaceSelection(which, results[0]);
+          } else {
+            setSuggestions(results);
+            setMeta({
+              isLoading: false,
+              error: out.error || null,
+              hasSearched: true,
+              activeIdx: -1,
+              isOpen: true,
+            });
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError' || reqId !== ctrlRef.current.reqId) return;
+          setSuggestions([]);
+          setMeta({
+            isLoading: false,
+            error: 'Search is temporarily unavailable.',
+            hasSearched: true,
+            activeIdx: -1,
+            isOpen: true,
+          });
+        }
+      }
+    },
+    [
+      originSuggestions,
+      destSuggestions,
+      originSearchMeta,
+      destSearchMeta,
+      originQuery,
+      destQuery,
+      applyReroutePlaceSelection,
+      cancelRerouteInputSearch,
+    ]
+  );
 
   // Interactive 3D Dark-Mode Fallback Renderer when VITE_MAPBOX_TOKEN is missing
   useEffect(() => {
@@ -3290,63 +3536,87 @@ export default function Map3D() {
               <input
                 type="text"
                 value={originQuery}
+                onCompositionStart={() => {
+                  originSearchControlRef.current.isComposing = true;
+                }}
+                onCompositionEnd={(e) => {
+                  originSearchControlRef.current.isComposing = false;
+                  handleOriginSearchChange(e.target.value);
+                }}
                 onChange={(e) => handleOriginSearchChange(e.target.value)}
-                onKeyDown={async (e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    if (originSuggestions.length > 0) {
-                      const s = originSuggestions[0];
-                      const newOrig = { name: s.name, coordinates: s.coordinates };
-                      setActiveDemoScenarioId(null);
-                      activeDemoScenarioIdRef.current = null;
-                      setOrigin(newOrig);
-                      originRef.current = newOrig;
-                      setOriginQuery(s.name);
-                      setOriginSuggestions([]);
-                      executeRerouteEvaluation(newOrig, destinationRef.current || destination, null);
-                    } else if (originQuery.trim().length >= 2) {
-                      const results = await searchPlaces(originQuery);
-                      if (results.length > 0) {
-                        const s = results[0];
-                        const newOrig = { name: s.name, coordinates: s.coordinates };
-                        setActiveDemoScenarioId(null);
-                        activeDemoScenarioIdRef.current = null;
-                        setOrigin(newOrig);
-                        originRef.current = newOrig;
-                        setOriginQuery(s.name);
-                        setOriginSuggestions([]);
-                        executeRerouteEvaluation(newOrig, destinationRef.current || destination, null);
-                      }
-                    }
+                onFocus={() => {
+                  if (
+                    originQuery.trim().length >= 2 &&
+                    (originSuggestions.length > 0 || originSearchMeta.error || originSearchMeta.hasSearched)
+                  ) {
+                    setOriginSearchMeta((prev) => ({ ...prev, isOpen: true }));
                   }
                 }}
+                onBlur={() => {
+                  setOriginSearchMeta((prev) => ({ ...prev, isOpen: false, activeIdx: -1 }));
+                }}
+                onKeyDown={(e) => handleRerouteInputKeyDown(e, 'origin')}
                 placeholder="Search Origin in Bengaluru..."
                 aria-label="Origin location"
+                aria-expanded={
+                  originSearchMeta.isOpen &&
+                  (originSearchMeta.isLoading ||
+                    Boolean(originSearchMeta.error) ||
+                    originSuggestions.length > 0 ||
+                    originSearchMeta.hasSearched)
+                }
                 className="sim-text-input"
               />
-              {originSuggestions.length > 0 && (
-                <div className="sim-suggestions">
-                  {originSuggestions.map((s, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      onClick={() => {
-                        const newOrig = { name: s.name, coordinates: s.coordinates };
-                        setActiveDemoScenarioId(null);
-                        activeDemoScenarioIdRef.current = null;
-                        setOrigin(newOrig);
-                        originRef.current = newOrig;
-                        setOriginQuery(s.name);
-                        setOriginSuggestions([]);
-                        executeRerouteEvaluation(newOrig, destinationRef.current || destination, null);
-                      }}
-                      className="sim-suggestion-item"
-                    >
-                      {s.display_name}
-                    </button>
-                  ))}
-                </div>
-              )}
+              {originSearchMeta.isOpen &&
+                (originSearchMeta.isLoading ||
+                  Boolean(originSearchMeta.error) ||
+                  originSuggestions.length > 0 ||
+                  (originSearchMeta.hasSearched && originQuery.trim().length >= 2)) && (
+                  <div className="sim-suggestions" role="listbox" aria-label="Origin suggestions">
+                    {originSearchMeta.isLoading && (
+                      <div className="sim-suggestions-state" role="status">
+                        Searching Bengaluru…
+                      </div>
+                    )}
+                    {!originSearchMeta.isLoading && originSearchMeta.error && (
+                      <div className="sim-suggestions-state sim-suggestions-error" role="status">
+                        {originSearchMeta.error}
+                      </div>
+                    )}
+                    {!originSearchMeta.isLoading &&
+                      !originSearchMeta.error &&
+                      originSuggestions.length === 0 &&
+                      originSearchMeta.hasSearched && (
+                        <div className="sim-suggestions-state" role="status">
+                          No results
+                        </div>
+                      )}
+                    {!originSearchMeta.isLoading &&
+                      originSuggestions.map((s, i) => (
+                        <button
+                          key={`${s.name}-${i}`}
+                          type="button"
+                          role="option"
+                          aria-selected={i === originSearchMeta.activeIdx}
+                          onMouseEnter={() =>
+                            setOriginSearchMeta((prev) => ({ ...prev, activeIdx: i }))
+                          }
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applyReroutePlaceSelection('origin', s);
+                          }}
+                          onClick={(e) => {
+                            if (e.detail === 0) applyReroutePlaceSelection('origin', s);
+                          }}
+                          className={`sim-suggestion-item ${
+                            i === originSearchMeta.activeIdx ? 'is-active' : ''
+                          }`}
+                        >
+                          {s.display_name}
+                        </button>
+                      ))}
+                  </div>
+                )}
             </div>
 
             <div className="reroute-swap-row">
@@ -3378,19 +3648,37 @@ export default function Map3D() {
                   let currentOrig = originRef.current || origin;
                   let currentDest = destinationRef.current || destination;
                   if (originQuery && originQuery.trim() !== currentOrig?.name) {
-                    const oRes = await searchPlaces(originQuery);
+                    const oOut = await searchPlacesDetailed(originQuery);
+                    const oRes = oOut.results || [];
                     if (oRes.length > 0) {
                       currentOrig = { name: oRes[0].name, coordinates: oRes[0].coordinates };
                       setOrigin(currentOrig);
                       originRef.current = currentOrig;
+                    } else if (oOut.error) {
+                      setOriginSearchMeta({
+                        isLoading: false,
+                        error: oOut.error,
+                        hasSearched: true,
+                        activeIdx: -1,
+                        isOpen: true,
+                      });
                     }
                   }
                   if (destQuery && destQuery.trim() !== currentDest?.name) {
-                    const dRes = await searchPlaces(destQuery);
+                    const dOut = await searchPlacesDetailed(destQuery);
+                    const dRes = dOut.results || [];
                     if (dRes.length > 0) {
                       currentDest = { name: dRes[0].name, coordinates: dRes[0].coordinates };
                       setDestination(currentDest);
                       destinationRef.current = currentDest;
+                    } else if (dOut.error) {
+                      setDestSearchMeta({
+                        isLoading: false,
+                        error: dOut.error,
+                        hasSearched: true,
+                        activeIdx: -1,
+                        isOpen: true,
+                      });
                     }
                   }
                   if (currentOrig?.coordinates && currentDest?.coordinates) {
@@ -3424,63 +3712,87 @@ export default function Map3D() {
               <input
                 type="text"
                 value={destQuery}
+                onCompositionStart={() => {
+                  destSearchControlRef.current.isComposing = true;
+                }}
+                onCompositionEnd={(e) => {
+                  destSearchControlRef.current.isComposing = false;
+                  handleDestSearchChange(e.target.value);
+                }}
                 onChange={(e) => handleDestSearchChange(e.target.value)}
-                onKeyDown={async (e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    if (destSuggestions.length > 0) {
-                      const s = destSuggestions[0];
-                      const newDest = { name: s.name, coordinates: s.coordinates };
-                      setActiveDemoScenarioId(null);
-                      activeDemoScenarioIdRef.current = null;
-                      setDestination(newDest);
-                      destinationRef.current = newDest;
-                      setDestQuery(s.name);
-                      setDestSuggestions([]);
-                      executeRerouteEvaluation(originRef.current || origin, newDest, null);
-                    } else if (destQuery.trim().length >= 2) {
-                      const results = await searchPlaces(destQuery);
-                      if (results.length > 0) {
-                        const s = results[0];
-                        const newDest = { name: s.name, coordinates: s.coordinates };
-                        setActiveDemoScenarioId(null);
-                        activeDemoScenarioIdRef.current = null;
-                        setDestination(newDest);
-                        destinationRef.current = newDest;
-                        setDestQuery(s.name);
-                        setDestSuggestions([]);
-                        executeRerouteEvaluation(originRef.current || origin, newDest, null);
-                      }
-                    }
+                onFocus={() => {
+                  if (
+                    destQuery.trim().length >= 2 &&
+                    (destSuggestions.length > 0 || destSearchMeta.error || destSearchMeta.hasSearched)
+                  ) {
+                    setDestSearchMeta((prev) => ({ ...prev, isOpen: true }));
                   }
                 }}
+                onBlur={() => {
+                  setDestSearchMeta((prev) => ({ ...prev, isOpen: false, activeIdx: -1 }));
+                }}
+                onKeyDown={(e) => handleRerouteInputKeyDown(e, 'destination')}
                 placeholder="Search Destination in Bengaluru..."
                 aria-label="Destination location"
+                aria-expanded={
+                  destSearchMeta.isOpen &&
+                  (destSearchMeta.isLoading ||
+                    Boolean(destSearchMeta.error) ||
+                    destSuggestions.length > 0 ||
+                    destSearchMeta.hasSearched)
+                }
                 className="sim-text-input"
               />
-              {destSuggestions.length > 0 && (
-                <div className="sim-suggestions">
-                  {destSuggestions.map((s, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      onClick={() => {
-                        const newDest = { name: s.name, coordinates: s.coordinates };
-                        setActiveDemoScenarioId(null);
-                        activeDemoScenarioIdRef.current = null;
-                        setDestination(newDest);
-                        destinationRef.current = newDest;
-                        setDestQuery(s.name);
-                        setDestSuggestions([]);
-                        executeRerouteEvaluation(originRef.current || origin, newDest, null);
-                      }}
-                      className="sim-suggestion-item"
-                    >
-                      {s.display_name}
-                    </button>
-                  ))}
-                </div>
-              )}
+              {destSearchMeta.isOpen &&
+                (destSearchMeta.isLoading ||
+                  Boolean(destSearchMeta.error) ||
+                  destSuggestions.length > 0 ||
+                  (destSearchMeta.hasSearched && destQuery.trim().length >= 2)) && (
+                  <div className="sim-suggestions" role="listbox" aria-label="Destination suggestions">
+                    {destSearchMeta.isLoading && (
+                      <div className="sim-suggestions-state" role="status">
+                        Searching Bengaluru…
+                      </div>
+                    )}
+                    {!destSearchMeta.isLoading && destSearchMeta.error && (
+                      <div className="sim-suggestions-state sim-suggestions-error" role="status">
+                        {destSearchMeta.error}
+                      </div>
+                    )}
+                    {!destSearchMeta.isLoading &&
+                      !destSearchMeta.error &&
+                      destSuggestions.length === 0 &&
+                      destSearchMeta.hasSearched && (
+                        <div className="sim-suggestions-state" role="status">
+                          No results
+                        </div>
+                      )}
+                    {!destSearchMeta.isLoading &&
+                      destSuggestions.map((s, i) => (
+                        <button
+                          key={`${s.name}-${i}`}
+                          type="button"
+                          role="option"
+                          aria-selected={i === destSearchMeta.activeIdx}
+                          onMouseEnter={() =>
+                            setDestSearchMeta((prev) => ({ ...prev, activeIdx: i }))
+                          }
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applyReroutePlaceSelection('destination', s);
+                          }}
+                          onClick={(e) => {
+                            if (e.detail === 0) applyReroutePlaceSelection('destination', s);
+                          }}
+                          className={`sim-suggestion-item ${
+                            i === destSearchMeta.activeIdx ? 'is-active' : ''
+                          }`}
+                        >
+                          {s.display_name}
+                        </button>
+                      ))}
+                  </div>
+                )}
             </div>
           </div>
 

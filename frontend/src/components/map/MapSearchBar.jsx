@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, MapPin, X, Navigation, Loader2 } from 'lucide-react';
-import { searchPlaces } from '../../services/locationiq';
-import { SEARCH_DEBOUNCE_MS } from '../../config/apis';
+import { searchPlacesDetailed } from '../../services/locationiq';
+import { SEARCH_DEBOUNCE_MS, SEARCH_MAX_RESULTS } from '../../config/apis';
 
-const MAX_SUGGESTIONS = 6;
+const MAX_SUGGESTIONS = SEARCH_MAX_RESULTS;
 
 /**
  * Pure keyboard state transition helper for the search combobox.
@@ -30,16 +30,37 @@ export function normalizeSelectedPlace(place) {
   };
 }
 
-export async function runSearchQuery({ query, searchFn = searchPlaces, limit = MAX_SUGGESTIONS }) {
+export async function runSearchQuery({
+  query,
+  searchFn = searchPlacesDetailed,
+  signal,
+  limit,
+}) {
+  const maxResults = limit ?? MAX_SUGGESTIONS;
   const trimmed = typeof query === 'string' ? query.trim() : '';
   if (trimmed.length < 2) {
     return { status: 'too_short', results: [], error: null };
   }
   try {
-    const res = await searchFn(trimmed);
-    const sliced = Array.isArray(res) ? res.slice(0, limit) : [];
+    const opts = {};
+    if (signal !== undefined) opts.signal = signal;
+    if (limit !== undefined) opts.limit = limit;
+    const res =
+      Object.keys(opts).length > 0 ? await searchFn(trimmed, opts) : await searchFn(trimmed);
+    if (res && !Array.isArray(res) && Array.isArray(res.results)) {
+      return {
+        status: res.status || (res.error ? 'error' : 'ok'),
+        results: res.results.slice(0, maxResults),
+        error: res.error || null,
+        source: res.source || 'remote',
+      };
+    }
+    const sliced = Array.isArray(res) ? res.slice(0, maxResults) : [];
     return { status: 'ok', results: sliced, error: null };
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      return { status: 'aborted', results: [], error: null };
+    }
     return {
       status: 'error',
       results: [],
@@ -53,7 +74,7 @@ export default function MapSearchBar({
   onSelectPlace,
   onClearPlace,
   onDirectionsToPlace,
-  searchFn = searchPlaces,
+  searchFn = searchPlacesDetailed,
   initialQuery = '',
   initialSuggestions = null,
   initialOpen = false,
@@ -70,7 +91,9 @@ export default function MapSearchBar({
 
   const containerRef = useRef(null);
   const requestIdRef = useRef(0);
+  const abortControllerRef = useRef(null);
   const skipNextDebounceRef = useRef(false);
+  const isComposingRef = useRef(false);
 
   // Sync external clear
   useEffect(() => {
@@ -79,8 +102,10 @@ export default function MapSearchBar({
     }
   }, [selectedPlace, query]);
 
-  // Debounced autocomplete via existing LocationIQ helper + local Bengaluru fallback
+  // Debounced, AbortController-cancelled autocomplete + fallback search
   useEffect(() => {
+    if (isComposingRef.current) return undefined;
+
     if (skipNextDebounceRef.current) {
       skipNextDebounceRef.current = false;
       return undefined;
@@ -88,6 +113,8 @@ export default function MapSearchBar({
 
     const trimmed = query.trim();
     if (trimmed.length < 2) {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
       requestIdRef.current++;
       setSuggestions([]);
       setIsLoading(false);
@@ -97,25 +124,34 @@ export default function MapSearchBar({
       return undefined;
     }
 
+    let mounted = true;
     const reqId = ++requestIdRef.current;
     const timer = setTimeout(async () => {
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
       setIsLoading(true);
       setErrorMsg(null);
       setIsOpen(true);
-      const out = await runSearchQuery({ query: trimmed, searchFn });
-      if (reqId !== requestIdRef.current) return;
-      if (out.status === 'error') {
-        setSuggestions([]);
-        setErrorMsg(out.error);
-      } else {
-        setSuggestions(out.results);
-      }
+      const out = await runSearchQuery({
+        query: trimmed,
+        searchFn,
+        signal: controller.signal,
+      });
+      if (!mounted || reqId !== requestIdRef.current || out.status === 'aborted') return;
+      setSuggestions(out.results || []);
+      setErrorMsg(out.error || null);
       setHasSearched(true);
       setActiveIndex(-1);
       setIsLoading(false);
     }, SEARCH_DEBOUNCE_MS);
 
-    return () => clearTimeout(timer);
+    return () => {
+      mounted = false;
+      clearTimeout(timer);
+      abortControllerRef.current?.abort();
+    };
   }, [query, searchFn]);
 
   // Close suggestions dropdown on outside click
@@ -133,6 +169,8 @@ export default function MapSearchBar({
   const choosePlace = (place) => {
     const normalized = normalizeSelectedPlace(place);
     if (!normalized) return;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     skipNextDebounceRef.current = true;
     setQuery(normalized.name);
     setIsOpen(false);
@@ -142,6 +180,8 @@ export default function MapSearchBar({
   };
 
   const handleClear = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     requestIdRef.current++;
     skipNextDebounceRef.current = false;
     setQuery('');
@@ -155,6 +195,8 @@ export default function MapSearchBar({
   };
 
   const handleKeyDown = async (e) => {
+    if (isComposingRef.current) return;
+
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (!isOpen && suggestions.length > 0) {
@@ -181,21 +223,30 @@ export default function MapSearchBar({
       const trimmed = query.trim();
       if (trimmed.length < 2) return;
 
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
       const reqId = ++requestIdRef.current;
+
       setIsLoading(true);
       setErrorMsg(null);
       setIsOpen(true);
-      const out = await runSearchQuery({ query: trimmed, searchFn });
-      if (reqId !== requestIdRef.current) return;
-      if (out.status === 'error') {
+      const out = await runSearchQuery({
+        query: trimmed,
+        searchFn,
+        signal: controller.signal,
+      });
+      if (reqId !== requestIdRef.current || out.status === 'aborted') return;
+      if (out.error && (!out.results || out.results.length === 0)) {
         setSuggestions([]);
         setErrorMsg(out.error);
         setHasSearched(true);
         setActiveIndex(-1);
-      } else if (out.results.length > 0) {
+      } else if (out.results && out.results.length > 0) {
         choosePlace(out.results[0]);
       } else {
         setSuggestions([]);
+        setErrorMsg(out.error || null);
         setHasSearched(true);
         setActiveIndex(-1);
       }
@@ -221,6 +272,13 @@ export default function MapSearchBar({
         <input
           type="text"
           value={query}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={(e) => {
+            isComposingRef.current = false;
+            setQuery(e.target.value);
+          }}
           onChange={(e) => {
             setQuery(e.target.value);
             if (e.target.value.trim().length >= 2) {
@@ -278,7 +336,6 @@ export default function MapSearchBar({
           )}
 
           {!isLoading &&
-            !errorMsg &&
             suggestions.map((item, idx) => {
               const primary = item.name || (item.display_name || '').split(',')[0];
               const secondary = item.display_name || item.locality || 'Bengaluru';
@@ -291,7 +348,13 @@ export default function MapSearchBar({
                   role="option"
                   aria-selected={isHighlighted}
                   onMouseEnter={() => setActiveIndex(idx)}
-                  onClick={() => choosePlace(item)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    choosePlace(item);
+                  }}
+                  onClick={(e) => {
+                    if (e.detail === 0) choosePlace(item);
+                  }}
                   className={`map-search-option ${isHighlighted ? 'is-active' : ''}`}
                 >
                   <MapPin size={15} className="map-search-option-icon" aria-hidden="true" />
