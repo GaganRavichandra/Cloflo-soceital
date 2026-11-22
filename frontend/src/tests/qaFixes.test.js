@@ -92,6 +92,7 @@ describe('QA pass regression tests', () => {
         liveRainfallMmHr: 120,
         liveCloggingPercent: 70,
         mapRef: { current: null },
+        initialShowMore: true,
         initialOpenSection: 'impact',
       })
     );
