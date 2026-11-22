@@ -430,7 +430,8 @@ export function computeBlockHourImpact(runContext, hourIndex = 0) {
         },
         geometry: {
           type: 'LineString',
-          coordinates: entry.coordinates,
+          coordinates:
+            entry.insideSamples.length >= 2 ? entry.insideSamples : entry.coordinates,
         },
       });
     }

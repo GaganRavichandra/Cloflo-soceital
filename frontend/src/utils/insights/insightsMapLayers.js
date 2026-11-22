@@ -56,11 +56,14 @@ export function registerIntegratedAnalysisLayers(map, labelLayerId) {
         layout: {
           'line-cap': 'round',
           'line-join': 'round',
+          'line-elevation-reference': 'ground',
+          'line-z-offset': 1.2,
         },
         paint: {
           'line-color': ['coalesce', ['get', 'color'], '#F97316'],
           'line-width': 4,
-          'line-opacity': 0.92,
+          'line-opacity': 0.95,
+          'line-occlusion-opacity': 0.85,
         },
       },
       labelLayerId

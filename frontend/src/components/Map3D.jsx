@@ -90,6 +90,48 @@ import { fetchLiveRainfallSnapshot, getRainfallAtPoint } from '../utils/insights
 
 const EMPTY_FC = { type: 'FeatureCollection', features: [] };
 
+/**
+ * Subdivides straight GeoJSON LineString segments so ground-referenced Mapbox v3
+ * 3D elevated lines follow terrain DEM elevation smoothly without cutting underground.
+ */
+export function densifyLineFeatureCollection(fc, stepsPerSegment = 16) {
+  if (!fc || !Array.isArray(fc.features)) return fc;
+  const steps = Math.max(1, Math.floor(Number(stepsPerSegment) || 1));
+  return {
+    ...fc,
+    features: fc.features.map((feat) => {
+      if (feat?.geometry?.type !== 'LineString' || !Array.isArray(feat.geometry.coordinates)) {
+        return feat;
+      }
+      const coords = feat.geometry.coordinates;
+      if (coords.length < 2 || steps <= 1) return feat;
+      const nextCoords = [coords[0]];
+      for (let i = 0; i < coords.length - 1; i++) {
+        const [x1, y1] = coords[i];
+        const [x2, y2] = coords[i + 1];
+        for (let s = 1; s <= steps; s++) {
+          const t = s / steps;
+          nextCoords.push([
+            Number((x1 + (x2 - x1) * t).toFixed(6)),
+            Number((y1 + (y2 - y1) * t).toFixed(6)),
+          ]);
+        }
+      }
+      return {
+        ...feat,
+        geometry: {
+          ...feat.geometry,
+          coordinates: nextCoords,
+        },
+      };
+    }),
+  };
+}
+
+export function buildDensifiedBoundaryGeoJSON(bounds, stepsPerSegment = 16) {
+  return densifyLineFeatureCollection(buildBlockBoundaryGeoJSON(bounds), stepsPerSegment);
+}
+
 // Primary & Secondary Stormwater Drains GeoJSON (163 Primary + 870 Secondary = 1,033 trunk corridors)
 const TRUNK_STORM_DRAINS_GEOJSON = {
   type: 'FeatureCollection',
@@ -862,7 +904,7 @@ export default function Map3D() {
     if (map) {
       const boundarySrc = map.getSource('block-boundary-source');
       if (boundarySrc && typeof boundarySrc.setData === 'function') {
-        boundarySrc.setData(buildBlockBoundaryGeoJSON(newBounds));
+        boundarySrc.setData(buildDensifiedBoundaryGeoJSON(newBounds));
       }
       const spotlightSrc = map.getSource('block-spotlight-source');
       if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
@@ -1245,7 +1287,7 @@ export default function Map3D() {
         if (series.bounds) {
           const boundarySrc = map.getSource('block-boundary-source');
           if (boundarySrc && typeof boundarySrc.setData === 'function') {
-            boundarySrc.setData(buildBlockBoundaryGeoJSON(series.bounds));
+            boundarySrc.setData(buildDensifiedBoundaryGeoJSON(series.bounds));
           }
           const spotlightSrc = map.getSource('block-spotlight-source');
           if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
@@ -1280,7 +1322,7 @@ export default function Map3D() {
 
         const boundarySrc = map.getSource('block-boundary-source');
         if (boundarySrc && typeof boundarySrc.setData === 'function') {
-          boundarySrc.setData(buildBlockBoundaryGeoJSON(bounds));
+          boundarySrc.setData(buildDensifiedBoundaryGeoJSON(bounds));
         }
 
         if (shouldFlyToBlock) {
@@ -1804,7 +1846,7 @@ export default function Map3D() {
     if (map) {
       const boundarySrc = map.getSource('block-boundary-source');
       if (boundarySrc && typeof boundarySrc.setData === 'function') {
-        boundarySrc.setData(buildBlockBoundaryGeoJSON(defaultBounds));
+        boundarySrc.setData(buildDensifiedBoundaryGeoJSON(defaultBounds));
       }
       const spotlightSrc = map.getSource('block-spotlight-source');
       if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
@@ -2066,34 +2108,11 @@ export default function Map3D() {
           labelLayerId
         );
 
-        // 4. Crisp 1 km × 1 km Block Boundary & Subtle 16 × 16 Grid Overlay (SIMULATE mode only — empty in IDLE)
+        // 4. Crisp ≈1.1 km × 1.1 km Block Boundary & 16 × 16 Grid Source (layer added above 3D buildings)
         mapInstance.addSource('block-boundary-source', {
           type: 'geojson',
           data: EMPTY_FC,
         });
-        mapInstance.addLayer(
-          {
-            id: 'block-boundary-line',
-            type: 'line',
-            source: 'block-boundary-source',
-            paint: {
-              'line-color': [
-                'case',
-                ['get', 'is_perimeter'],
-                '#38BDF8',
-                'rgba(56, 189, 248, 0.18)',
-              ],
-              'line-width': [
-                'case',
-                ['get', 'is_perimeter'],
-                2.6,
-                0.75,
-              ],
-              'line-opacity': 0.92,
-            },
-          },
-          labelLayerId
-        );
 
         // 6. City-Wide Flood Water Grid (REROUTE mode only — empty in IDLE, vibrant cyan/blue palette)
         mapInstance.addSource('flood-water-grid', {
@@ -2362,6 +2381,36 @@ export default function Map3D() {
           } catch {}
         }
 
+        // 11b. Ground-elevated Block Boundary & 16 × 16 Grid Overlay (stays above water & 3D terrain/buildings)
+        mapInstance.addLayer(
+          {
+            id: 'block-boundary-line',
+            type: 'line',
+            source: 'block-boundary-source',
+            layout: {
+              'line-elevation-reference': 'ground',
+              'line-z-offset': 0.6,
+            },
+            paint: {
+              'line-color': [
+                'case',
+                ['get', 'is_perimeter'],
+                '#38BDF8',
+                'rgba(125, 211, 252, 0.36)',
+              ],
+              'line-width': [
+                'case',
+                ['get', 'is_perimeter'],
+                2.8,
+                1.0,
+              ],
+              'line-opacity': 0.94,
+              'line-occlusion-opacity': 0.85,
+            },
+          },
+          labelLayerId
+        );
+
         // 12. Integrated SIMULATE & REROUTE analysis layers (empty until triggered)
         registerIntegratedAnalysisLayers(mapInstance, labelLayerId);
       });
@@ -2422,7 +2471,7 @@ export default function Map3D() {
 
           // 7. Keep the new grid visible IMMEDIATELY with no water/building colours until Run is pressed
           if (boundarySrc && typeof boundarySrc.setData === 'function') {
-            boundarySrc.setData(buildBlockBoundaryGeoJSON(newBounds));
+            boundarySrc.setData(buildDensifiedBoundaryGeoJSON(newBounds));
           }
           if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
             spotlightSrc.setData(EMPTY_FC);
@@ -2470,7 +2519,7 @@ export default function Map3D() {
           if (activeBounds) {
             const boundarySrc = mapInstance.getSource('block-boundary-source');
             if (boundarySrc && typeof boundarySrc.setData === 'function') {
-              boundarySrc.setData(buildBlockBoundaryGeoJSON(activeBounds));
+              boundarySrc.setData(buildDensifiedBoundaryGeoJSON(activeBounds));
             }
             const spotlightSrc = mapInstance.getSource('block-spotlight-source');
             if (spotlightSrc && typeof spotlightSrc.setData === 'function') {
@@ -2487,7 +2536,7 @@ export default function Map3D() {
         } else if (activeModeRef.current === 'HARVEST' && harvestBoundsRef.current) {
           const boundarySrc = mapInstance.getSource('block-boundary-source');
           if (boundarySrc && typeof boundarySrc.setData === 'function') {
-            boundarySrc.setData(buildBlockBoundaryGeoJSON(harvestBoundsRef.current));
+            boundarySrc.setData(buildDensifiedBoundaryGeoJSON(harvestBoundsRef.current));
           }
         } else if (activeModeRef.current === 'REROUTE') {
           const cityWaterSrc = mapInstance.getSource('flood-water-grid');
