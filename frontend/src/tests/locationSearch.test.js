@@ -16,6 +16,7 @@ import MapSearchBar, {
   runSearchQuery,
   computeNextHighlightIndex,
 } from '../components/map/MapSearchBar';
+import Map3D from '../components/Map3D';
 import { SEARCH_DEBOUNCE_MS, SEARCH_VIEWBOX } from '../config/apis';
 
 describe('JOB 1: Shared LocationIQ Search (Top-Left Bar & REROUTE Origin/Destination)', () => {
@@ -275,5 +276,10 @@ describe('JOB 1: Shared LocationIQ Search (Top-Left Bar & REROUTE Origin/Destina
     expect(mapSrc).toContain('handleRerouteInputKeyDown');
     expect(mapSrc).toContain('Searching Bengaluru');
     expect(mapSrc).toContain('No results');
+
+    // Render smoke check ensures no TDZ ReferenceError or synchronous render crash in Map3D
+    const html = renderToStaticMarkup(React.createElement(Map3D));
+    expect(html).toContain('map-viewport');
+    expect(html).toContain('Search Bengaluru');
   });
 });

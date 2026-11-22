@@ -1747,6 +1747,18 @@ export default function Map3D() {
   // ============================================================================
   // Mode Transition Handlers (Strict Two-Mode State Machine: IDLE | SIMULATE | REROUTE)
   // ============================================================================
+  const cancelRerouteInputSearch = useCallback((ctrlRef) => {
+    const ctrl = ctrlRef?.current;
+    if (!ctrl) return;
+    if (ctrl.timerId) {
+      clearTimeout(ctrl.timerId);
+      ctrl.timerId = null;
+    }
+    ctrl.abortController?.abort();
+    ctrl.abortController = null;
+    ctrl.reqId += 1;
+  }, []);
+
   const resetHarvestState = useCallback(() => {
     harvestBoundsRef.current = null;
     setHarvestBounds(null);
@@ -1799,7 +1811,7 @@ export default function Map3D() {
         spotlightSrc.setData(EMPTY_FC);
       }
     }
-  }, [resetHarvestState]);
+  }, [resetHarvestState, cancelRerouteInputSearch]);
 
   const resetModesForReroute = useCallback(() => {
     simulationRequestIdRef.current++;
@@ -2583,18 +2595,6 @@ export default function Map3D() {
   }, [activeMode, showRerouteDrains, showRerouteHotspots]);
 
   // Shared debounced / AbortController-cancelled LocationIQ Autocomplete for REROUTE Origin & Destination
-  const cancelRerouteInputSearch = useCallback((ctrlRef) => {
-    const ctrl = ctrlRef?.current;
-    if (!ctrl) return;
-    if (ctrl.timerId) {
-      clearTimeout(ctrl.timerId);
-      ctrl.timerId = null;
-    }
-    ctrl.abortController?.abort();
-    ctrl.abortController = null;
-    ctrl.reqId += 1;
-  }, []);
-
   useEffect(() => () => {
     cancelRerouteInputSearch(originSearchControlRef);
     cancelRerouteInputSearch(destSearchControlRef);
