@@ -3987,8 +3987,8 @@ body,
   }
 
   .map-viewport.has-bottom-sheet {
-    --bottom-ctrl-offset: calc(40vh + 34px);
-    --bottom-ctrl-offset: calc(40dvh + 34px);
+    --bottom-ctrl-offset: calc(38vh + 42px);
+    --bottom-ctrl-offset: calc(38dvh + 42px);
   }
 
   .map-search-anchor {
@@ -4058,40 +4058,61 @@ body,
     left: 10px;
     right: 58px;
     width: auto;
-    max-height: 24vh;
-    max-height: 24dvh;
-    padding: 10px 12px;
-    gap: 8px;
+    max-height: 25vh;
+    max-height: 25dvh;
+    padding: 9px 11px;
+    gap: 6px;
+  }
+
+  .map-viewport:not(.has-bottom-sheet) .sim-panel {
+    max-height: 50vh;
+    max-height: 50dvh;
   }
 
   .reroute-panel,
   .harvest-panel {
     top: auto;
-    bottom: 26px;
+    bottom: 34px;
     left: 10px;
     right: 10px;
     width: auto;
-    max-height: 40vh;
-    max-height: 40dvh;
+    max-height: 38vh;
+    max-height: 38dvh;
     border-radius: 14px;
   }
 
   .block-analysis-card {
     top: auto;
-    bottom: 114px;
+    bottom: 148px;
     left: 10px;
     right: 10px;
     width: auto;
-    max-height: 26vh;
-    max-height: 26dvh;
+    max-height: 20vh;
+    max-height: 20dvh;
     border-radius: 14px;
   }
 
   .timeline-dock {
     left: 10px;
     right: 10px;
-    bottom: 24px;
-    padding: 8px 10px;
+    bottom: 30px;
+    padding: 6px 10px;
+    gap: 5px;
+  }
+
+  .timeline-top-row {
+    gap: 6px;
+  }
+
+  .timeline-ctrl-btn {
+    height: 25px;
+    padding: 0 8px;
+    font-size: 10.5px;
+  }
+
+  .timeline-marker-btn {
+    padding: 1px 4px;
+    font-size: 9.5px;
   }
 
   .harvest-sliders-grid,

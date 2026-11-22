@@ -522,11 +522,13 @@ export default function BlockAnalysisCard({
                         <div className="ba-row-block">
                           <div className="ba-row-title">Essential services in block</div>
                           <div className="ba-small-text">
-                            {impact.services.error
-                              ? impact.services.error
-                              : impact.services.items.length === 0
-                                ? 'None listed in cached OSM data inside block.'
-                                : `${impact.services.items.length} listed inside block.`}
+                            {!initialFacilitiesState && servicesState.loadedForKey !== blockKey
+                              ? 'Loading essential services…'
+                              : impact.services.error
+                                ? impact.services.error
+                                : impact.services.items.length === 0
+                                  ? 'None listed in cached OSM data inside block.'
+                                  : `${impact.services.items.length} listed inside block.`}
                           </div>
                           {!impact.services.error && impact.services.items.length > 0 && (
                             <ul className="ba-list">

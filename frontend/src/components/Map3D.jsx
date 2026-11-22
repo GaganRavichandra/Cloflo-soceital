@@ -1828,6 +1828,7 @@ export default function Map3D() {
       if (!endpoints) return;
       const { origin: userOrigin, destination: destPoint } = endpoints;
 
+      setSelectedSearchPlace(null);
       resetModesForReroute();
       setActiveDemoScenarioId(null);
       activeDemoScenarioIdRef.current = null;
