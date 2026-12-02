@@ -77,14 +77,12 @@ export function identifyRouteDivergenceAndAffectedSection(
 
   // 1. Locate divergence point between primary and safe alternate
   let divergencePoint = null;
-  let divergenceIndex = 0;
 
   for (let i = 0; i < Math.min(pCoords.length, sCoords.length); i++) {
     const dist = calculateDistanceKm(pCoords[i], sCoords[i]);
     if (dist > 0.12) {
       // Divergence detected (>120 meters apart)
-      divergenceIndex = Math.max(0, i - 1);
-      divergencePoint = pCoords[divergenceIndex];
+      divergencePoint = pCoords[Math.max(0, i - 1)];
       break;
     }
   }

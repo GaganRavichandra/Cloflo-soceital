@@ -12,7 +12,7 @@ function getStoredLocalAlerts(): AwarenessAlert[] {
   } catch {
     // fallback
   }
-  return SEED_AWARENESS_ALERTS;
+  return SEED_AWARENESS_ALERTS as unknown as AwarenessAlert[];
 }
 
 function saveLocalAlerts(alerts: AwarenessAlert[]) {
@@ -216,6 +216,6 @@ export function subscribeToRealtimeAlerts(onUpdate: (alert: AwarenessAlert) => v
     .subscribe();
 
   return () => {
-    supabase.removeChannel(channel);
+    supabase?.removeChannel(channel);
   };
 }

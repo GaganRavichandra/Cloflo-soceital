@@ -114,7 +114,7 @@ class RoadNetworkGraph {
       for (const edge of neighbors) {
         if (visited.has(edge.to) || excludedEdgeIds.has(edge.edgeId)) continue;
 
-        let edgeCost = 0;
+        let edgeCost;
         const durationMins = (edge.distanceKm / edge.baseSpeedKmH) * 60;
 
         if (costMode === 'distance') {

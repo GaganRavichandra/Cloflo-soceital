@@ -266,7 +266,7 @@ describe('Supabase Auth Service (Mocked Client)', () => {
     expect(signupHtml).toContain('Back to log in');
 
     const appHtml = renderToStaticMarkup(React.createElement(App));
-    expect(appHtml).toContain('login-page');
-    expect(appHtml).not.toContain('map-viewport');
+    expect(appHtml).toContain('Check my area');
+    expect(appHtml).not.toContain('login-page');
   });
 });

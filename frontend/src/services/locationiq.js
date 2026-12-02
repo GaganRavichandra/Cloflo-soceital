@@ -14,6 +14,10 @@ import {
  */
 
 const LOCAL_BENGALURU_PLACES = [
+  { display_name: 'MG Road Metro Station & Boulevard, CBD', lat: 12.9756, lon: 77.6066, locality: 'MG Road' },
+  { display_name: 'Brigade Road / Church Street, off MG Road', lat: 12.9736, lon: 77.6074, locality: 'MG Road' },
+  { display_name: 'Trinity Circle / Halasuru, MG Road East', lat: 12.9729, lon: 77.6170, locality: 'MG Road' },
+  { display_name: 'Vidhana Soudha / Cubbon Park, CBD', lat: 12.9794, lon: 77.5908, locality: 'CBD' },
   { display_name: 'EcoSpace Business Park, Outer Ring Road, Bellandur', lat: 12.9260, lon: 77.6848, locality: 'Bellandur' },
   { display_name: 'Central Silk Board Junction, Hosur Road / ORR', lat: 12.9177, lon: 77.6238, locality: 'Silk Board' },
   { display_name: 'Indiranagar 100 Feet Road & Metro Station', lat: 12.9784, lon: 77.6408, locality: 'Indiranagar' },
@@ -26,8 +30,14 @@ const LOCAL_BENGALURU_PLACES = [
   { display_name: 'Whitefield ITPL Main Road', lat: 12.9850, lon: 77.7310, locality: 'Whitefield' },
   { display_name: 'Kempegowda International Airport (BLR)', lat: 13.1986, lon: 77.7066, locality: 'Devanahalli' },
   { display_name: 'Electronic City Phase 1, Elevated Expressway', lat: 12.8452, lon: 77.6602, locality: 'Electronic City' },
-  { display_name: 'MG Road Metro Station / Brigade Road', lat: 12.9756, lon: 77.6066, locality: 'CBD' },
   { display_name: 'Domlur Intermediate Ring Road Flyover', lat: 12.9609, lon: 77.6387, locality: 'Domlur' },
+  { display_name: 'Majestic / Kempegowda Bus Station & Metro', lat: 12.9767, lon: 77.5713, locality: 'Majestic' },
+  { display_name: 'KR Puram Cable Bridge & Tin Factory', lat: 13.0012, lon: 77.6745, locality: 'KR Puram' },
+  { display_name: 'BTM Layout 2nd Stage, Udupi Garden Junction', lat: 12.9166, lon: 77.6101, locality: 'BTM Layout' },
+  { display_name: 'Jayanagar 4th Block Shopping Complex', lat: 12.9250, lon: 77.5838, locality: 'Jayanagar' },
+  { display_name: 'Yeshwanthpur Circle & Metro Station', lat: 13.0238, lon: 77.5529, locality: 'Yeshwanthpur' },
+  { display_name: 'Ulsoor Lake & Kensington Road', lat: 12.9814, lon: 77.6197, locality: 'Ulsoor' },
+  { display_name: 'HAL Old Airport Road, Murugeshpalya', lat: 12.9592, lon: 77.6578, locality: 'HAL' },
 ];
 
 const LOCATIONIQ_PLACEHOLDER_PATTERNS = [

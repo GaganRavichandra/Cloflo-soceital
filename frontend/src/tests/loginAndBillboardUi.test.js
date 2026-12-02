@@ -46,10 +46,10 @@ describe('Login Gate & Auth Service', () => {
     expect(html).not.toContain('map-viewport');
   });
 
-  it('shows the login page before the map app on initial load', () => {
+  it('renders the v2 Home screen with Check my area CTA on initial load (no blocking login wall)', () => {
     const html = renderToStaticMarkup(React.createElement(App));
-    expect(html).toContain('login-page');
-    expect(html).not.toContain('map-viewport');
+    expect(html).toContain('Check my area');
+    expect(html).not.toContain('login-page');
   });
 
   it('validates empty fields and email format without hitting Supabase, and allows Guest entry', async () => {

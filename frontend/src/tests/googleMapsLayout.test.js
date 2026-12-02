@@ -187,10 +187,10 @@ describe('Phase 1: Google Maps Style Layout (Control Stack, Account Circle, Sear
     ).toBe(true);
     expect(setIsOpenOutside).toHaveBeenCalledWith(false);
 
-    // Verify App.jsx removed the old bottom-left button and Map3D re-enabled attribution
+    // Verify App.jsx renders AppShell directly (no old bottom-left auth-session-pill) and Map3D keeps attribution
     const appSrc = readFileSync(resolve(process.cwd(), 'src/App.jsx'), 'utf8');
     expect(appSrc).not.toContain('auth-session-pill');
-    expect(appSrc).toContain('AccountMenu');
+    expect(appSrc).toContain('AppShell');
     const mapSrc = readFileSync(resolve(process.cwd(), 'src/components/Map3D.jsx'), 'utf8');
     expect(mapSrc).toContain('attributionControl: true');
   });

@@ -1,0 +1,16 @@
+{
+  "rainMmHr": 40,
+  "totalCells": 78400,
+  "hotspotsEvaluated": 398,
+  "hotspotsHighOrSevere": 230,
+  "hotspotCapturePct": 57.8,
+  "hotspotModeratePlusPct": 100,
+  "cityHighOrSevere": 7011,
+  "cityHighSeverePct": 8.9,
+  "breakdown": {
+    "severe": 410,
+    "high": 6601,
+    "moderate": 5270,
+    "low": 66119
+  }
+}

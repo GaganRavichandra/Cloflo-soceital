@@ -52,5 +52,5 @@ export async function fetchHydrologySimulation(
   }
 
   // Deterministic local simulation engine
-  return evaluateInstantaneousState(hour, rainfall, isMitigated);
+  return evaluateInstantaneousState(hour, rainfall, isMitigated) as unknown as BasinHydrologyState;
 }

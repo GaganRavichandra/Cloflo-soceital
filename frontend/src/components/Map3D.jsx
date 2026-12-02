@@ -2957,7 +2957,7 @@ export default function Map3D() {
           ? lookupBlockCellDepth(activeHourState, b.lng, b.lat)
           : 0;
         const risk = activeHourState
-          ? classifySixTierBuildingRisk(depthM)
+          ? classifyThreeTierBuildingRisk(depthM)
           : { color: null };
 
         const baseCorners = [

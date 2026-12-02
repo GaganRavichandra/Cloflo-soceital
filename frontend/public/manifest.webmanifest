@@ -1,0 +1,9 @@
+{
+  "name": "bits2wave — Bengaluru Rain to Risk to Action",
+  "short_name": "bits2wave",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a0a0d",
+  "theme_color": "#0a0a0d",
+  "description": "Next 3 hours predicted street waterlogging risk, lower-risk routing, and rainwater harvesting impact for Bengaluru."
+}
