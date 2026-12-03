@@ -54,10 +54,11 @@ describe("Phase 6: RWH Calculator & Authority Zone Ranking", () => {
           expiresAt: new Date(Date.now() + 3600_000).toISOString(),
         },
       ],
-      limit: 15,
     });
 
-    expect(rows.length).toBeGreaterThan(5);
+    expect(rows.length).toBe(grid.zones.length);
+    expect(rows.some((r) => r.riskLevel === "High")).toBe(true);
+    expect(rows.some((r) => r.riskLevel === "Moderate")).toBe(true);
     expect(rows[0].riskScore).toBeGreaterThanOrEqual(rows[1].riskScore);
     const totalConfirmed = rows.reduce((s, r) => s + r.confirmedReports, 0);
     const totalDrain = rows.reduce((s, r) => s + r.drainReports, 0);

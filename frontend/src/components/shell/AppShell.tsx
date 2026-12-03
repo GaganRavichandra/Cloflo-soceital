@@ -102,6 +102,7 @@ export function AppShell() {
   const [rainData, setRainData] = useState<RainApiResponse | null>(null);
   const [whatIfMmHr, setWhatIfMmHr] = useState<number>(0);
   const [hasWhatIfOverride, setHasWhatIfOverride] = useState(false);
+  const [authorityDemoMm, setAuthorityDemoMm] = useState<number | null>(null);
 
   const [showDrains, setShowDrains] = useState(true);
   const [showReports, setShowReports] = useState(true);
@@ -267,12 +268,13 @@ export function AppShell() {
   }, [rainData]);
 
   const activeRainMmHr = useMemo(() => {
+    if (activeScreen === "authority" && authorityDemoMm !== null) return authorityDemoMm;
     if (hasWhatIfOverride) return whatIfMmHr;
     if (selectedHourIdx !== "peak" && rainData?.hourly?.[selectedHourIdx]) {
       return rainData.hourly[selectedHourIdx].mmHr;
     }
     return forecastPeakMmHr;
-  }, [hasWhatIfOverride, whatIfMmHr, selectedHourIdx, rainData, forecastPeakMmHr]);
+  }, [activeScreen, authorityDemoMm, hasWhatIfOverride, whatIfMmHr, selectedHourIdx, rainData, forecastPeakMmHr]);
   const confirmedSignals = useMemo(
     () => toConfirmedReportSignals(reportsList),
     [reportsList],
@@ -444,27 +446,27 @@ export function AppShell() {
       }),
     [propertyRwh.stormLiters, propertyRwh.overflowRunoffLiters, adoptionPct],
   );
+  const effectiveAuthorityMm = authorityDemoMm !== null ? authorityDemoMm : forecastPeakMmHr;
   const authorityRows = useMemo(
     () =>
       rankZonesForAuthority({
         grid: riskGrid,
-        whatIfMmHr: whatIfMmHr || 40,
+        whatIfMmHr: effectiveAuthorityMm,
         reports: reportsList,
       }),
-    [riskGrid, whatIfMmHr, reportsList],
+    [riskGrid, effectiveAuthorityMm, reportsList],
   );
   const handleExportAuthorityCsv = useCallback(() => {
-    const scenarioMm = whatIfMmHr || 40;
-    const csv = formatAuthorityCsv(authorityRows, scenarioMm);
+    const csv = formatAuthorityCsv(authorityRows, effectiveAuthorityMm);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `bits2wave-authority-${scenarioMm}mm.csv`;
+    a.download = `bits2wave-authority-${Math.round(effectiveAuthorityMm)}mm.csv`;
     a.click();
     URL.revokeObjectURL(url);
     setToastMsg("Downloaded zone priority ranking CSV.");
-  }, [authorityRows, whatIfMmHr]);
+  }, [authorityRows, effectiveAuthorityMm]);
 
   return (
     <div className="relative h-[100dvh] w-screen overflow-hidden bg-[#0a0a0d] text-[#f5f5f7]">
@@ -616,7 +618,13 @@ export function AppShell() {
 
       {/* Main Responsive Drawer anchored cleanly below Top-Left Search Bar */}
       {panelOpen && (
-        <main className="pointer-events-none absolute inset-x-2 bottom-2 z-30 flex flex-col gap-2 md:inset-x-auto md:left-[80px] md:top-[68px] md:bottom-4 md:w-[368px]">
+        <main
+          className={`pointer-events-none absolute inset-x-2 bottom-2 z-30 flex flex-col gap-2 md:inset-x-auto md:left-[80px] md:top-[68px] md:bottom-4 ${
+            activeScreen === "authority"
+              ? "md:w-[548px] max-w-[calc(100vw-96px)]"
+              : "md:w-[368px]"
+          }`}
+        >
           <div className="pointer-events-auto max-h-[42dvh] overflow-y-auto pr-0.5 md:max-h-full">
             {activeScreen === "home" && (
               <HomeScreen
@@ -773,11 +781,12 @@ export function AppShell() {
 
             {activeScreen === "authority" && (
               <AuthorityScreen
-                whatIfMmHr={whatIfMmHr || 40}
-                onWhatIfChange={(mm) => {
-                  setWhatIfMmHr(mm);
-                  setHasWhatIfOverride(true);
-                }}
+                whatIfMmHr={effectiveAuthorityMm}
+                liveRainMmHr={forecastPeakMmHr}
+                asOfTime={asOfTime}
+                isDemoPreset={authorityDemoMm !== null}
+                onRevertToLive={() => setAuthorityDemoMm(null)}
+                onWhatIfChange={(mm) => setAuthorityDemoMm(mm)}
                 rows={authorityRows}
                 onExportCsv={handleExportAuthorityCsv}
               />

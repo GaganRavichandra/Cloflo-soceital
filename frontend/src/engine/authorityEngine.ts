@@ -18,10 +18,11 @@ export function rankZonesForAuthority(params: {
   reports: CommunityReportItem[];
   limit?: number;
 }): AuthorityZoneRow[] {
-  const { grid, whatIfMmHr, reports, limit = 25 } = params;
+  const { grid, whatIfMmHr, reports, limit } = params;
   if (!grid || !Array.isArray(grid.zones) || grid.zones.length === 0) {
     return [];
   }
+  const effectiveLimit = limit ?? grid.zones.length;
 
   const acc = grid.zones.map((name) => ({
     wardName: name,
@@ -82,7 +83,7 @@ export function rankZonesForAuthority(params: {
         b.highSevereCells - a.highSevereCells ||
         b.confirmedReports - a.confirmedReports,
     )
-    .slice(0, limit);
+    .slice(0, effectiveLimit);
 }
 
 function csvCell(v: unknown): string {

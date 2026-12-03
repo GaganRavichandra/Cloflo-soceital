@@ -2,7 +2,7 @@ import type React from "react";
 
 export interface GlassTableColumn<T> {
   key: string;
-  header: string;
+  header: React.ReactNode;
   align?: "left" | "right";
   render: (row: T) => React.ReactNode;
 }
