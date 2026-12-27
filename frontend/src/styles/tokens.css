@@ -68,33 +68,43 @@
 }
 
 :root {
-  /* Base obsidian metal palette (matches LiquidMetalButton inner face #202020 -> #000000) */
-  --lm-bg-base: #0a0a0d;
-  --lm-surface-top: #202024;
-  --lm-surface-bottom: #000000;
-  --lm-glass-fill: rgba(14, 14, 18, 0.86);
-  --lm-glass-fill-elevated: rgba(24, 24, 30, 0.92);
-  --lm-glass-blur: blur(22px) saturate(165%);
+  /* Base iOS Liquid Glass obsidian palette */
+  --lm-bg-base: #090a0f;
+  --lm-surface-top: rgba(34, 36, 44, 0.78);
+  --lm-surface-bottom: rgba(10, 11, 16, 0.9);
+  --lm-glass-fill: linear-gradient(
+    180deg,
+    rgba(28, 30, 38, 0.72) 0%,
+    rgba(13, 14, 19, 0.82) 100%
+  );
+  --lm-glass-fill-elevated: linear-gradient(
+    180deg,
+    rgba(36, 39, 48, 0.84) 0%,
+    rgba(16, 17, 23, 0.92) 100%
+  );
+  --lm-glass-blur: blur(28px) saturate(190%);
 
-  /* Chrome & silver neutrals */
+  /* Chrome & silver specular neutrals */
   --lm-text-primary: #f5f5f7;
   --lm-text-secondary: #d1d5db;
   --lm-text-muted: #9ca3af;
   --lm-border-metallic: linear-gradient(
-    135deg,
-    rgba(255, 255, 255, 0.34) 0%,
-    rgba(161, 161, 170, 0.14) 45%,
-    rgba(255, 255, 255, 0.24) 100%
+    145deg,
+    rgba(255, 255, 255, 0.36) 0%,
+    rgba(180, 195, 215, 0.14) 42%,
+    rgba(255, 255, 255, 0.22) 100%
   );
-  --lm-border-solid: rgba(255, 255, 255, 0.16);
-  --lm-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --lm-border-solid: rgba(255, 255, 255, 0.18);
+  --lm-inner-highlight:
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05);
 
-  /* Stacked shadow matching LiquidMetalButton */
+  /* Layered Apple Liquid Glass depth shadows */
   --lm-shadow-layered:
-    0 0 0 1px rgba(0, 0, 0, 0.45),
-    0 18px 24px -6px rgba(0, 0, 0, 0.55),
-    0 8px 12px -4px rgba(0, 0, 0, 0.35),
-    0 2px 5px 0 rgba(0, 0, 0, 0.25);
+    0 0 0 1px rgba(0, 0, 0, 0.42),
+    0 20px 38px -10px rgba(0, 0, 0, 0.65),
+    0 8px 16px -6px rgba(0, 0, 0, 0.4),
+    0 2px 6px 0 rgba(0, 0, 0, 0.25);
 
   /* Single cool highlight accent */
   --lm-accent: #64d2ff;
@@ -214,8 +224,27 @@
 
 @media (prefers-reduced-motion: reduce) {
   .lm-metal-secondary,
-  .lm-glass-panel * {
+  .lm-glass-panel *,
+  .ios-dynamic-island {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }
+}
+
+.ios-dynamic-island {
+  background: linear-gradient(180deg, rgba(22, 24, 31, 0.84) 0%, rgba(10, 11, 15, 0.92) 100%);
+  backdrop-filter: blur(30px) saturate(195%);
+  -webkit-backdrop-filter: blur(30px) saturate(195%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+    0 16px 36px -8px rgba(0, 0, 0, 0.72),
+    0 4px 12px rgba(0, 0, 0, 0.4);
+  transition:
+    width 0.42s cubic-bezier(0.32, 1.24, 0.4, 1),
+    max-width 0.42s cubic-bezier(0.32, 1.24, 0.4, 1),
+    border-radius 0.38s cubic-bezier(0.32, 1.24, 0.4, 1),
+    border-color 0.28s ease,
+    box-shadow 0.28s ease,
+    transform 0.32s cubic-bezier(0.32, 1.24, 0.4, 1);
 }

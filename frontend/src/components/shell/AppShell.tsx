@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
@@ -16,6 +16,7 @@ import {
   type BlockSimulationStats,
   type HarvestFootprintStats,
 } from "@/components/map/BengaluruMapView";
+import { NavigationDynamicIsland } from "@/components/routing/NavigationDynamicIsland";
 import { HomeScreen } from "@/components/screens/HomeScreen";
 import { MyAreaScreen } from "@/components/screens/MyAreaScreen";
 import { RouteScreen, type VehicleKind } from "@/components/screens/RouteScreen";
@@ -40,9 +41,21 @@ import {
   type EvaluatedRouteOption,
   type RouteEndpoint,
 } from "@/engine/routeRiskEngine";
+import {
+  assessUpcomingRouteHazards,
+  evaluateDynamicRerouteSuggestion,
+  evaluateNavigationProgress,
+  resolveNavigationPose,
+  selectDynamicIslandState,
+  computeBearingDeg,
+  type DynamicRerouteSuggestion,
+  type RouteWeatherStatus,
+} from "@/engine/navigationEngine";
+import { haversineMeters } from "@/engine/riskEngine";
 import { calculatePropertyRwh, calculateWardRwhImpact } from "@/engine/rwhCalculator";
 import { formatAuthorityCsv, rankZonesForAuthority } from "@/engine/authorityEngine";
 import { fetchRainForCell, snapToNearestRainCell, type RainGridCellInfo } from "@/services/rainClient";
+import { fetchRouteWeatherMonitor } from "@/services/liveRainfall";
 import {
   clearCitizenReport,
   confirmCitizenReport,
@@ -116,6 +129,28 @@ export function AppShell() {
   const [routeOptions, setRouteOptions] = useState<EvaluatedRouteOption[]>([]);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const [isRouting, setIsRouting] = useState(false);
+
+  const [isNavigating, setIsNavigating] = useState(false);
+  const [navFollowUser, setNavFollowUser] = useState(true);
+  const [navHeadingUp, setNavHeadingUp] = useState(true);
+  const [userGpsLocation, setUserGpsLocation] = useState<[number, number] | null>(null);
+  const [prevRawGpsLocation, setPrevRawGpsLocation] = useState<[number, number] | null>(null);
+  const [userGpsHeading, setUserGpsHeading] = useState<number | null>(null);
+  const [userGpsSpeedMs, setUserGpsSpeedMs] = useState<number | null>(null);
+  const [userGpsAccuracyM, setUserGpsAccuracyM] = useState<number | null>(null);
+  const [compassHeading, setCompassHeading] = useState<number | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<"idle" | "acquiring" | "active" | "denied" | "unavailable">("idle");
+  const [gpsError, setGpsError] = useState<string | null>(null);
+  const [isRecalculatingOffRoute, setIsRecalculatingOffRoute] = useState(false);
+  const [navWeatherStatus, setNavWeatherStatus] = useState<RouteWeatherStatus | null>(null);
+  const [rerouteSuggestion, setRerouteSuggestion] = useState<DynamicRerouteSuggestion | null>(null);
+  const [dismissedRerouteFingerprint, setDismissedRerouteFingerprint] = useState<string | null>(null);
+
+  const gpsWatchIdRef = useRef<number | null>(null);
+  const lastRawGpsRef = useRef<[number, number] | null>(null);
+  const maxTraveledDistanceRef = useRef<number>(0);
+  const lastOffRouteRecalcAtRef = useRef<number>(0);
+  const lastDynamicEvalKeyRef = useRef<string>("");
 
   const [reportType, setReportType] = useState<ReportKind>("waterlogging");
   const [depthBucket, setDepthBucket] = useState<DepthBucket>("10_30");
@@ -280,6 +315,457 @@ export function AppShell() {
     () => toConfirmedReportSignals(reportsList),
     [reportsList],
   );
+
+  const selectedRoute = useMemo(
+    () => routeOptions.find((r) => r.id === selectedRouteId) || routeOptions[0] || null,
+    [routeOptions, selectedRouteId],
+  );
+
+  const stopNavigationCleanup = useCallback(() => {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.geolocation &&
+      gpsWatchIdRef.current !== null
+    ) {
+      navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+      gpsWatchIdRef.current = null;
+    }
+    setIsNavigating(false);
+    setNavFollowUser(true);
+    setNavHeadingUp(true);
+    setGpsStatus("idle");
+    setGpsError(null);
+    setIsRecalculatingOffRoute(false);
+    setRerouteSuggestion(null);
+    setDismissedRerouteFingerprint(null);
+    setNavWeatherStatus(null);
+    setCompassHeading(null);
+    setUserGpsSpeedMs(null);
+    setUserGpsAccuracyM(null);
+    setPrevRawGpsLocation(null);
+    lastRawGpsRef.current = null;
+    maxTraveledDistanceRef.current = 0;
+    lastDynamicEvalKeyRef.current = "";
+  }, []);
+
+  useEffect(() => () => stopNavigationCleanup(), [stopNavigationCleanup]);
+
+  // Device compass listener so arrow turns smoothly when stationary on supported mobile devices
+  useEffect(() => {
+    if (!isNavigating || typeof window === "undefined") return undefined;
+    const handleOrientation = (evt: DeviceOrientationEvent) => {
+      const webkitEvt = evt as DeviceOrientationEvent & { webkitCompassHeading?: number };
+      if (typeof webkitEvt.webkitCompassHeading === "number" && Number.isFinite(webkitEvt.webkitCompassHeading)) {
+        setCompassHeading(webkitEvt.webkitCompassHeading);
+        return;
+      }
+      if (evt.absolute && typeof evt.alpha === "number" && Number.isFinite(evt.alpha)) {
+        setCompassHeading((360 - evt.alpha) % 360);
+      }
+    };
+    window.addEventListener("deviceorientationabsolute", handleOrientation as EventListener, true);
+    window.addEventListener("deviceorientation", handleOrientation as EventListener, true);
+    return () => {
+      window.removeEventListener("deviceorientationabsolute", handleOrientation as EventListener, true);
+      window.removeEventListener("deviceorientation", handleOrientation as EventListener, true);
+    };
+  }, [isNavigating]);
+
+  const handleStartNavigation = useCallback(() => {
+    if (!selectedRoute) return;
+    setIsNavigating(true);
+    setNavFollowUser(true);
+    setNavHeadingUp(true);
+    setGpsError(null);
+    setRerouteSuggestion(null);
+    setDismissedRerouteFingerprint(null);
+    setActiveScreen("route");
+    setPanelOpen(true);
+
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      setGpsStatus("unavailable");
+      setGpsError("GPS not supported in this browser — showing route guidance.");
+      return;
+    }
+
+    if (gpsWatchIdRef.current !== null) {
+      navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+      gpsWatchIdRef.current = null;
+    }
+
+    setGpsStatus("acquiring");
+    gpsWatchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        const coords: [number, number] = [
+          Number(pos.coords.longitude.toFixed(6)),
+          Number(pos.coords.latitude.toFixed(6)),
+        ];
+        if (lastRawGpsRef.current) {
+          const movedM = haversineMeters(
+            lastRawGpsRef.current[0],
+            lastRawGpsRef.current[1],
+            coords[0],
+            coords[1],
+          );
+          if (movedM >= 4) {
+            setPrevRawGpsLocation(lastRawGpsRef.current);
+            lastRawGpsRef.current = coords;
+          }
+        } else {
+          lastRawGpsRef.current = coords;
+        }
+        setUserGpsLocation(coords);
+        setGpsCoords(coords);
+        setUserGpsHeading(
+          typeof pos.coords.heading === "number" && Number.isFinite(pos.coords.heading)
+            ? pos.coords.heading
+            : null,
+        );
+        setUserGpsSpeedMs(
+          typeof pos.coords.speed === "number" && Number.isFinite(pos.coords.speed)
+            ? pos.coords.speed
+            : null,
+        );
+        setUserGpsAccuracyM(
+          typeof pos.coords.accuracy === "number" && Number.isFinite(pos.coords.accuracy)
+            ? pos.coords.accuracy
+            : null,
+        );
+        setGpsStatus("active");
+        setGpsError(null);
+      },
+      (err) => {
+        setGpsStatus(err?.code === 1 ? "denied" : "unavailable");
+        setGpsError(
+          err?.code === 1
+            ? "Location permission denied — monitoring route forecast without live GPS."
+            : "GPS signal unavailable — monitoring route telemetry.",
+        );
+      },
+      { enableHighAccuracy: true, maximumAge: 2000, timeout: 12000 },
+    );
+  }, [selectedRoute]);
+
+  useEffect(() => {
+    maxTraveledDistanceRef.current = 0;
+  }, [selectedRouteId]);
+
+  const navProgress = useMemo(() => {
+    if (!isNavigating || !selectedRoute) return null;
+    const hardwareHeading =
+      typeof userGpsHeading === "number" &&
+      Number.isFinite(userGpsHeading) &&
+      (userGpsSpeedMs === null || userGpsSpeedMs >= 1.2)
+        ? userGpsHeading
+        : null;
+    const movementHeading =
+      userGpsLocation &&
+      prevRawGpsLocation &&
+      haversineMeters(
+        prevRawGpsLocation[0],
+        prevRawGpsLocation[1],
+        userGpsLocation[0],
+        userGpsLocation[1],
+      ) >= 8
+        ? computeBearingDeg(prevRawGpsLocation, userGpsLocation)
+        : null;
+    const progress = evaluateNavigationProgress(userGpsLocation, selectedRoute, Date.now(), {
+      travelHeadingDeg: hardwareHeading ?? movementHeading,
+      previousMaxTraveledM: maxTraveledDistanceRef.current,
+    });
+    return progress;
+  }, [
+    isNavigating,
+    selectedRoute,
+    userGpsLocation,
+    prevRawGpsLocation,
+    userGpsHeading,
+    userGpsSpeedMs,
+  ]);
+
+  useEffect(() => {
+    if (navProgress && !navProgress.isWrongWay && navProgress.traveledDistanceM > maxTraveledDistanceRef.current) {
+      maxTraveledDistanceRef.current = navProgress.traveledDistanceM;
+    }
+  }, [navProgress]);
+
+  const navPose = useMemo(() => {
+    if (!isNavigating || !selectedRoute || !navProgress) return null;
+    return resolveNavigationPose({
+      rawGpsCoord: userGpsLocation,
+      previousRawCoord: prevRawGpsLocation,
+      gpsHeading: userGpsHeading,
+      gpsSpeedMs: userGpsSpeedMs,
+      compassHeading,
+      route: selectedRoute,
+      progress: navProgress,
+    });
+  }, [
+    isNavigating,
+    selectedRoute,
+    navProgress,
+    userGpsLocation,
+    prevRawGpsLocation,
+    userGpsHeading,
+    userGpsSpeedMs,
+    compassHeading,
+  ]);
+
+  // Monitor live rainfall & forecast at user's position and along active route
+  useEffect(() => {
+    if (!isNavigating || !selectedRoute) return undefined;
+    const ctrl = new AbortController();
+    let active = true;
+
+    const refreshWeather = () => {
+      void fetchRouteWeatherMonitor({
+        userCoords: userGpsLocation || selectedRoute.coordinates[0],
+        routeCoordinates: selectedRoute.coordinates,
+        existingForecastHourly: rainData?.hourly || [],
+        overrideMmHr: hasWhatIfOverride ? whatIfMmHr : null,
+        signal: ctrl.signal,
+      })
+        .then((status) => {
+          if (active) setNavWeatherStatus(status as RouteWeatherStatus);
+        })
+        .catch(() => {});
+    };
+
+    refreshWeather();
+    const timer = window.setInterval(refreshWeather, 90000);
+    return () => {
+      active = false;
+      ctrl.abort();
+      window.clearInterval(timer);
+    };
+  }, [
+    isNavigating,
+    selectedRoute,
+    userGpsLocation,
+    rainData?.hourly,
+    hasWhatIfOverride,
+    whatIfMmHr,
+  ]);
+
+  // Off-route & wrong-way detection -> automatic route recalculation from live GPS coordinates
+  useEffect(() => {
+    const needsRecalc = Boolean(navProgress?.isOffRoute || navProgress?.isWrongWay);
+    if (!isNavigating || !needsRecalc || !userGpsLocation || !destName.trim()) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastOffRouteRecalcAtRef.current < 10000 || isRecalculatingOffRoute) {
+      return;
+    }
+    lastOffRouteRecalcAtRef.current = now;
+    setIsRecalculatingOffRoute(true);
+
+    const dest = destEndpoint ?? resolvePlaceByName(destName);
+    const monitorRain =
+      navWeatherStatus?.available && navWeatherStatus.routePeakMmHr !== null
+        ? navWeatherStatus.routePeakMmHr
+        : activeRainMmHr;
+
+    void planAndRankRoutes({
+      origin: { name: "Current GPS location", coordinates: userGpsLocation },
+      destination: dest,
+      vehicle,
+      rainfallMmHr: monitorRain,
+      grid: riskGrid,
+      confirmedReports: confirmedSignals,
+      hotspots,
+      originHeadingDeg:
+        typeof userGpsHeading === "number" &&
+        Number.isFinite(userGpsHeading) &&
+        (userGpsSpeedMs === null || userGpsSpeedMs >= 0.8)
+          ? userGpsHeading
+          : null,
+    })
+      .then((recalculated) => {
+        if (recalculated.length > 0) {
+          // Never replace a real road-following Mapbox route with a synthetic straight-line fallback
+          if (selectedRoute?.isRealRoad && recalculated.every((r) => !r.isRealRoad)) {
+            return;
+          }
+          maxTraveledDistanceRef.current = 0;
+          setRouteOptions(recalculated);
+          setSelectedRouteId(recalculated[0].id);
+          if (!navProgress?.isWrongWay) {
+            setToastMsg("Recalculated route from your current position.");
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        setIsRecalculatingOffRoute(false);
+      });
+  }, [
+    isNavigating,
+    navProgress?.isOffRoute,
+    navProgress?.isWrongWay,
+    userGpsLocation,
+    destName,
+    destEndpoint,
+    navWeatherStatus,
+    activeRainMmHr,
+    vehicle,
+    riskGrid,
+    confirmedSignals,
+    hotspots,
+    isRecalculatingOffRoute,
+    selectedRoute?.isRealRoad,
+    userGpsHeading,
+    userGpsSpeedMs,
+  ]);
+
+  // Dynamic rerouting when rainfall, hazard reports, or vehicle clearance risk changes
+  useEffect(() => {
+    if (!isNavigating || !selectedRoute || !destName.trim()) return undefined;
+    const effectiveRain =
+      navWeatherStatus?.available && navWeatherStatus.routePeakMmHr !== null
+        ? navWeatherStatus.routePeakMmHr
+        : activeRainMmHr;
+    const evalKey = `${selectedRoute.id}|${Math.round(effectiveRain)}|${confirmedSignals.length}|${vehicle}`;
+    if (lastDynamicEvalKeyRef.current === evalKey) return undefined;
+    lastDynamicEvalKeyRef.current = evalKey;
+
+    let active = true;
+    const originCoord = userGpsLocation || selectedRoute.coordinates[0];
+    const dest = destEndpoint ?? resolvePlaceByName(destName);
+
+    void planAndRankRoutes({
+      origin: { name: originName || "Current corridor", coordinates: originCoord },
+      destination: dest,
+      vehicle,
+      rainfallMmHr: effectiveRain,
+      grid: riskGrid,
+      confirmedReports: confirmedSignals,
+      hotspots,
+    })
+      .then((candidates) => {
+        if (!active) return;
+        // Never suggest a synthetic straight-line graph chord over a real road route
+        const filtered = selectedRoute.isRealRoad
+          ? candidates.filter((c) => c.isRealRoad)
+          : candidates;
+        const suggestion = evaluateDynamicRerouteSuggestion({
+          activeRoute: selectedRoute,
+          candidates: filtered,
+          dismissedFingerprint: dismissedRerouteFingerprint,
+        });
+        setRerouteSuggestion(suggestion);
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [
+    isNavigating,
+    selectedRoute,
+    destName,
+    destEndpoint,
+    originName,
+    userGpsLocation,
+    navWeatherStatus,
+    activeRainMmHr,
+    confirmedSignals,
+    vehicle,
+    riskGrid,
+    hotspots,
+    dismissedRerouteFingerprint,
+  ]);
+
+  const upcomingWarnings = useMemo(() => {
+    if (!isNavigating || !selectedRoute || !navProgress || !navWeatherStatus) return [];
+    return assessUpcomingRouteHazards({
+      route: selectedRoute,
+      traveledDistanceM: navProgress.traveledDistanceM,
+      weather: navWeatherStatus,
+      overrideMmHr: hasWhatIfOverride ? whatIfMmHr : null,
+      grid: riskGrid,
+      hotspots,
+      confirmedReports: confirmedSignals,
+    });
+  }, [
+    isNavigating,
+    selectedRoute,
+    navProgress,
+    navWeatherStatus,
+    hasWhatIfOverride,
+    whatIfMmHr,
+    riskGrid,
+    hotspots,
+    confirmedSignals,
+  ]);
+
+  const fallbackWeatherStatus: RouteWeatherStatus = useMemo(
+    () => ({
+      source: hasWhatIfOverride ? "simulated" : rainData ? "forecast" : "unavailable",
+      asOfTime: rainData?.asOfTime || fallbackTime,
+      userMmHr: hasWhatIfOverride ? whatIfMmHr : null,
+      routePeakMmHr: hasWhatIfOverride ? whatIfMmHr : rainData ? activeRainMmHr : null,
+      forecastHourly: rainData?.hourly || [],
+      forecastPeakMmHr: rainData ? forecastPeakMmHr : null,
+      classification:
+        hasWhatIfOverride || rainData
+          ? {
+              tier:
+                activeRainMmHr < 0.1
+                  ? "dry"
+                  : activeRainMmHr < 7.5
+                    ? "light"
+                    : activeRainMmHr < 35.5
+                      ? "moderate"
+                      : activeRainMmHr < 64.5
+                        ? "heavy"
+                        : "very_heavy",
+              label:
+                activeRainMmHr < 0.1
+                  ? "Dry"
+                  : activeRainMmHr < 7.5
+                    ? "Light"
+                    : activeRainMmHr < 35.5
+                      ? "Moderate"
+                      : activeRainMmHr < 64.5
+                        ? "Heavy"
+                        : "Very Heavy",
+              isRaining: activeRainMmHr >= 0.1,
+            }
+          : { tier: "unavailable", label: "Unavailable", isRaining: false },
+      available: Boolean(hasWhatIfOverride || rainData),
+    }),
+    [hasWhatIfOverride, whatIfMmHr, rainData, activeRainMmHr, forecastPeakMmHr, fallbackTime],
+  );
+
+  const effectiveWeatherStatus = navWeatherStatus || fallbackWeatherStatus;
+
+  const dynamicIslandState = useMemo(() => {
+    if (!isNavigating || !navProgress) return null;
+    return selectDynamicIslandState({
+      progress: navProgress,
+      weather: effectiveWeatherStatus,
+      warnings: upcomingWarnings,
+    });
+  }, [isNavigating, navProgress, effectiveWeatherStatus, upcomingWarnings]);
+
+  const handleAcceptReroute = useCallback(() => {
+    if (!rerouteSuggestion) return;
+    const alt = rerouteSuggestion.candidate;
+    setRouteOptions((prev) => {
+      const rest = prev.filter((r) => r.id !== alt.id);
+      return [alt, ...rest];
+    });
+    setSelectedRouteId(alt.id);
+    setRerouteSuggestion(null);
+    setToastMsg("Switched to lower-risk route.");
+  }, [rerouteSuggestion]);
+
+  const handleKeepCurrentRoute = useCallback(() => {
+    if (!rerouteSuggestion) return;
+    setDismissedRerouteFingerprint(rerouteSuggestion.fingerprint);
+    setRerouteSuggestion(null);
+  }, [rerouteSuggestion]);
 
   const handleUseGpsForReport = useCallback(() => {
     if (typeof navigator === "undefined" || !navigator.geolocation) {
@@ -491,11 +977,26 @@ export function AppShell() {
           onBlockSimStats={setBlockSimStats}
           onHarvestFootprintsChange={setHarvestFootprints}
           onSelectRoute={setSelectedRouteId}
+          isNavigating={isNavigating}
+          navFollowUser={navFollowUser}
+          navHeadingUp={navHeadingUp}
+          userGpsLocation={navPose?.displayCoord ?? userGpsLocation}
+          userGpsHeading={navPose?.bearing ?? userGpsHeading}
+          userGpsAccuracyM={userGpsAccuracyM}
+          onMapUserDrag={() => setNavFollowUser(false)}
+          onRecenterNav={() => {
+            setNavFollowUser(true);
+            setNavHeadingUp(true);
+          }}
+          onToggleNavHeading={() => setNavHeadingUp((prev) => !prev)}
           routes={routeOptions.map((r) => ({
             id: r.id,
             coordinates: r.coordinates,
             color: r.color,
             selected: r.id === selectedRouteId,
+            durationMin: r.durationMin,
+            riskLevel: r.riskLevel,
+            label: r.label,
             hazards: r.hazards,
           }))}
           pins={[
@@ -599,20 +1100,32 @@ export function AppShell() {
         </button>
       </aside>
 
-      {/* Google Maps Style Floating Top-Left Search Bar (above drawer so dropdown never bleeds through) */}
-      <div className="pointer-events-auto absolute left-2 right-2 top-[62px] z-50 md:left-[80px] md:right-auto md:top-3 md:w-[368px]">
-        <PlaceAutocompleteInput
-          ariaLabel="Search Bengaluru address or area"
-          value={searchQuery}
-          placeholder="Search Bengaluru location"
-          onChange={setSearchQuery}
-          onSelectPlace={(place) => {
-            void loadAreaForecast(place.coordinates, place.name);
-            setPanelOpen(true);
-          }}
-          onClear={() => setSearchQuery("")}
+      {/* Google Maps Style Floating Top-Left Search Bar (hidden during active navigation so Dynamic Island stays unobstructed) */}
+      {!isNavigating && (
+        <div className="pointer-events-auto absolute left-2 right-2 top-[62px] z-50 md:left-[80px] md:right-auto md:top-3 md:w-[368px]">
+          <PlaceAutocompleteInput
+            ariaLabel="Search Bengaluru address or area"
+            value={searchQuery}
+            placeholder="Search Bengaluru location"
+            onChange={setSearchQuery}
+            onSelectPlace={(place) => {
+              void loadAreaForecast(place.coordinates, place.name);
+              setPanelOpen(true);
+            }}
+            onClear={() => setSearchQuery("")}
+          />
+        </div>
+      )}
+
+      {/* Apple Dynamic Island-style active navigation alert pill */}
+      {isNavigating && dynamicIslandState && (
+        <NavigationDynamicIsland
+          state={dynamicIslandState}
+          rerouteSuggestion={rerouteSuggestion}
+          onAcceptReroute={handleAcceptReroute}
+          onKeepCurrentRoute={handleKeepCurrentRoute}
         />
-      </div>
+      )}
 
       {/* Toast notification */}
       {toastMsg && (
@@ -701,12 +1214,22 @@ export function AppShell() {
                   durationMin: r.durationMin,
                   distanceKm: r.distanceKm,
                   riskLevel: r.riskLevel,
+                  floodExposurePct: r.floodExposurePct,
+                  passable: r.passable,
                   reason: r.reason,
                   hazards: r.hazards,
+                  steps: r.steps,
                 }))}
                 selectedRouteId={selectedRouteId}
                 activeRainMmHr={activeRainMmHr}
                 hasPinOrigin={Boolean(selectedCoords)}
+                isNavigating={isNavigating}
+                navProgress={navProgress}
+                gpsStatus={gpsStatus}
+                gpsError={gpsError}
+                isRecalculatingOffRoute={isRecalculatingOffRoute}
+                weatherStatus={effectiveWeatherStatus}
+                upcomingWarnings={upcomingWarnings}
                 onOriginChange={(name) => {
                   setOriginName(name);
                   setOriginEndpoint(null);
@@ -731,11 +1254,17 @@ export function AppShell() {
                 onVehicleChange={setVehicle}
                 onFindRoutes={() => void handleFindRoutes()}
                 onSelectRoute={setSelectedRouteId}
+                onStartNavigation={handleStartNavigation}
+                onEndNavigation={stopNavigationCleanup}
+                onAcceptReroute={handleAcceptReroute}
+                onKeepCurrentRoute={handleKeepCurrentRoute}
                 onCancelRoute={() => {
+                  stopNavigationCleanup();
                   setRouteOptions([]);
                   setSelectedRouteId(null);
                 }}
                 onGoBack={() => {
+                  stopNavigationCleanup();
                   setRouteOptions([]);
                   setSelectedRouteId(null);
                   setActiveScreen(previousScreen !== "route" ? previousScreen : "home");

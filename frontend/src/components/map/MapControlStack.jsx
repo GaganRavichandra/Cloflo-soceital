@@ -8,6 +8,7 @@ import {
   Minus,
   X,
   SlidersHorizontal,
+  Compass,
 } from 'lucide-react';
 import { CONTROL_STACK_ZOOM_IDLE_MS } from '../../config/apis';
 
@@ -179,6 +180,12 @@ export default function MapControlStack({
   locateNotice = null,
   isRightPanelOpen = false,
   initialExpanded = false,
+  isNavigating = false,
+  navFollowUser = true,
+  navHeadingUp = true,
+  navBearing = 0,
+  onRecenterNav,
+  onToggleNavHeading,
   onToggleView,
   onTogglePan360,
   onLocateMe,
@@ -298,6 +305,42 @@ export default function MapControlStack({
                 onZoomOutClick: handleZoomOutClick,
               })}
             </div>
+          )}
+
+          {isNavigating && (
+            !navFollowUser ? (
+              <button
+                type="button"
+                onClick={onRecenterNav}
+                aria-label="Recenter on route"
+                title="Recenter on route"
+                className="map-ctrl-btn map-ctrl-tooltip active"
+                style={{ width: 'auto', padding: '0 12px', borderRadius: '999px', gap: '5px', fontSize: '11px', fontWeight: 600 }}
+              >
+                <LocateFixed size={15} aria-hidden="true" />
+                <span>Recenter</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onToggleNavHeading}
+                aria-pressed={navHeadingUp}
+                aria-label={navHeadingUp ? 'Switch to north-up map' : 'Turn map with direction of travel'}
+                title={navHeadingUp ? 'Heading-up active (tap for north-up)' : 'North-up active (tap to follow direction)'}
+                data-tooltip={navHeadingUp ? 'Heading-up (tap for north-up)' : 'North-up (tap to follow)'}
+                className={`map-ctrl-btn map-ctrl-tooltip ${navHeadingUp ? 'active' : ''}`}
+                style={{ borderRadius: '50%' }}
+              >
+                <Compass
+                  size={17}
+                  style={{
+                    transform: `rotate(${-((navBearing || 0) % 360)}deg)`,
+                    transition: 'transform 0.35s ease',
+                  }}
+                  aria-hidden="true"
+                />
+              </button>
+            )
           )}
 
           <button

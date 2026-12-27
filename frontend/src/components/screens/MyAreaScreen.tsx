@@ -139,14 +139,14 @@ export function MyAreaScreen({
       </div>
 
       {/* What-if rain slider */}
-      <div className="flex flex-col gap-2.5 border-t border-white/10 pt-3">
+      <div className="flex flex-col gap-2.5 rounded-2xl border border-white/12 bg-white/[0.03] p-3 backdrop-blur-xl">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-[#f5f5f7]">What-if rain intensity</span>
           {isOverride && (
             <button
               type="button"
               onClick={onResetToForecast}
-              className="lm-focus-ring rounded-full border border-[#64d2ff]/40 bg-[#142634] px-2.5 py-1 text-[11px] font-medium text-[#64d2ff] hover:bg-[#193346]"
+              className="lm-focus-ring rounded-full border border-[#38bdf8]/45 bg-[#0a84ff]/18 px-2.5 py-1 text-[11px] font-medium text-[#7dd3fc] backdrop-blur-md transition-colors hover:bg-[#0a84ff]/28"
             >
               Reset to forecast ({Math.round(forecastPeakMmHr)} mm/hr)
             </button>

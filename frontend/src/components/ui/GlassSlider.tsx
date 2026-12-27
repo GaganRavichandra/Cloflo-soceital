@@ -25,7 +25,7 @@ export function GlassSlider({
 }: GlassSliderProps) {
   const inputId = id || `slider-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2 rounded-2xl border border-white/15 bg-white/[0.04] p-3 backdrop-blur-xl shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]">
       <div className="flex items-center justify-between gap-2">
         <label
           htmlFor={inputId}
@@ -33,7 +33,7 @@ export function GlassSlider({
         >
           {label}
         </label>
-        <span className="text-sm font-semibold tabular-nums text-[#f5f5f7]">
+        <span className="rounded-full border border-white/15 bg-white/[0.06] px-2.5 py-0.5 text-xs font-semibold tabular-nums text-[#f5f5f7]">
           {value} {unit}
         </span>
       </div>

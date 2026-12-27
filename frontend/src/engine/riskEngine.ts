@@ -42,6 +42,8 @@ export interface ConfirmedReportSignal {
   lat: number;
   lng: number;
   depthBucket: "lt_10" | "10_30" | "gt_30";
+  type?: "waterlogging" | "blocked_drain";
+  vehicleStuck?: boolean;
   confirmed: boolean;
 }
 

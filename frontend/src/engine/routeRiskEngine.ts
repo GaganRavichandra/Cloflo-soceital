@@ -30,6 +30,17 @@ export interface RouteHazardMarker {
   level: RiskLevel;
   kind: "waterlogging_cell" | "hotspot" | "confirmed_report";
   label: string;
+  confirmedClosure?: boolean;
+}
+
+export interface RouteStep {
+  instruction: string;
+  distanceM: number;
+  durationS: number;
+  maneuverType: string;
+  maneuverModifier?: string;
+  location: [number, number] | null;
+  streetName?: string;
 }
 
 export interface EvaluatedRouteOption {
@@ -42,9 +53,13 @@ export interface EvaluatedRouteOption {
   riskLevel: RiskLevel;
   riskPenalty: number;
   zonesCrossed: number;
+  floodExposurePct: number;
+  passable: boolean;
   hazards: RouteHazardMarker[];
+  steps: RouteStep[];
   reason: string;
   color: string;
+  isRealRoad?: boolean;
 }
 
 interface GraphNode {
@@ -109,12 +124,21 @@ function scorePolylineRisk(
   riskLevel: RiskLevel;
   riskPenalty: number;
   zonesCrossed: number;
+  floodExposurePct: number;
+  passable: boolean;
   hazards: RouteHazardMarker[];
 } {
   const cfg = VEHICLE_ROUTING_CONFIG[vehicle];
   const hasConfirmed = confirmedReports.some((r) => r.confirmed);
   if (rainfallMmHr <= 0 && !hasConfirmed && !collectHazards) {
-    return { riskLevel: "Low", riskPenalty: 0, zonesCrossed: 0, hazards: [] };
+    return {
+      riskLevel: "Low",
+      riskPenalty: 0,
+      zonesCrossed: 0,
+      floodExposurePct: 0,
+      passable: true,
+      hazards: [],
+    };
   }
 
   const totalM = measurePathKm(coords) * 1000;
@@ -124,6 +148,9 @@ function scorePolylineRisk(
   let maxLevel: RiskLevel = "Low";
   let zonesCrossed = 0;
   let inHazardZone = false;
+  let exposedSamples = 0;
+  let totalSamples = 0;
+  let hasClosureOrSevere = false;
   let cumM = 0;
   const hazards: RouteHazardMarker[] = [];
 
@@ -148,22 +175,40 @@ function scorePolylineRisk(
       const lat = ay + (by - ay) * t;
       const { level } = lookupRiskAtCoord(grid, lng, lat, rainfallMmHr, confirmedReports);
 
+      totalSamples++;
+      if (LEVEL_RANK[level] >= LEVEL_RANK[cfg.cautionLevel]) {
+        exposedSamples++;
+      }
+
       penalty += cfg.penalties[level];
       if (LEVEL_RANK[level] > LEVEL_RANK[maxLevel]) {
         maxLevel = level;
       }
 
+      const rep = confirmedReports.find(
+        (r) => r.confirmed && haversineMeters(lng, lat, r.lng, r.lat) <= 250,
+      );
+      if (rep && (rep.vehicleStuck || rep.depthBucket === "gt_30")) {
+        hasClosureOrSevere = true;
+      }
+      if (LEVEL_RANK[level] >= LEVEL_RANK[cfg.avoidLevel] && LEVEL_RANK[level] >= LEVEL_RANK.Severe) {
+        hasClosureOrSevere = true;
+      }
+
       if (collectHazards) {
-        const rep = confirmedReports.find(
-          (r) => r.confirmed && haversineMeters(lng, lat, r.lng, r.lat) <= 250,
-        );
         if (rep) {
+          const isClosure = Boolean(rep.vehicleStuck || rep.depthBucket === "gt_30");
           pushHazard({
             lng: rep.lng,
             lat: rep.lat,
             level: level === "Low" ? "High" : level,
             kind: "confirmed_report",
-            label: "Confirmed citizen waterlogging/drain report on corridor",
+            confirmedClosure: isClosure,
+            label: isClosure
+              ? "Road closure / deep waterlogging reported on corridor"
+              : rep.type === "blocked_drain"
+                ? "Clogged stormwater drain confirmed on corridor"
+                : "Waterlogging reported on corridor",
           });
         } else {
           const hs = hotspots.find(
@@ -206,10 +251,15 @@ function scorePolylineRisk(
     cumM += segM;
   }
 
+  const floodExposurePct =
+    totalSamples > 0 ? Math.round((exposedSamples / totalSamples) * 100) : 0;
+
   return {
     riskLevel: maxLevel,
     riskPenalty: Math.round(penalty),
     zonesCrossed,
+    floodExposurePct,
+    passable: !hasClosureOrSevere,
     hazards,
   };
 }
@@ -313,12 +363,101 @@ function findGraphRoute(params: {
     coordinates.push(params.destination.coordinates);
   }
 
+  const distanceKm = measurePathKm(coordinates);
+  const realisticMin = Math.max(3, Math.round(distanceKm * 2.4));
   return {
     id: params.id,
     coordinates,
-    distanceKm: measurePathKm(coordinates),
-    baseDurationMin: Math.max(3, Math.round(baseDurationMin)),
+    distanceKm,
+    baseDurationMin: Math.max(realisticMin, Math.round(baseDurationMin)),
   };
+}
+
+function bearingDeg(a: [number, number], b: [number, number]): number {
+  const lat1 = (a[1] * Math.PI) / 180;
+  const lat2 = (b[1] * Math.PI) / 180;
+  const dLng = ((b[0] - a[0]) * Math.PI) / 180;
+  const y = Math.sin(dLng) * Math.cos(lat2);
+  const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+function compassLabel(deg: number): string {
+  const dirs = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"];
+  return dirs[Math.round(deg / 45) % 8];
+}
+
+function buildGeometricStepsFromCoords(coords: [number, number][], durationMin: number): RouteStep[] {
+  if (coords.length < 2) return [];
+  let totalM = 0;
+  for (let i = 0; i < coords.length - 1; i++) {
+    totalM += haversineMeters(coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1]);
+  }
+  totalM = Math.max(100, totalM);
+  const avgSpeedMs = Math.max(2, totalM / Math.max(60, durationMin * 60));
+  const steps: RouteStep[] = [];
+
+  let accumDist = haversineMeters(coords[0][0], coords[0][1], coords[1][0], coords[1][1]);
+  let prevBearing = bearingDeg(coords[0], coords[1]);
+
+  steps.push({
+    instruction: `Head ${compassLabel(prevBearing)} along route`,
+    distanceM: Math.round(accumDist),
+    durationS: Math.round(accumDist / avgSpeedMs),
+    maneuverType: "depart",
+    maneuverModifier: "straight",
+    location: coords[0],
+  });
+
+  for (let i = 1; i < coords.length - 1; i++) {
+    const segM = haversineMeters(coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1]);
+    if (segM < 20) continue;
+    const nextBearing = bearingDeg(coords[i], coords[i + 1]);
+    let delta = nextBearing - prevBearing;
+    if (delta > 180) delta -= 360;
+    if (delta < -180) delta += 360;
+
+    if (Math.abs(delta) >= 28 && accumDist >= 120) {
+      const modifier =
+        delta > 65 ? "right" : delta > 25 ? "slight right" : delta < -65 ? "left" : "slight left";
+      const label =
+        modifier === "right"
+          ? "Turn right"
+          : modifier === "slight right"
+            ? "Keep right"
+            : modifier === "left"
+              ? "Turn left"
+              : "Keep left";
+      steps.push({
+        instruction: label,
+        distanceM: Math.round(segM),
+        durationS: Math.round(segM / avgSpeedMs),
+        maneuverType: "turn",
+        maneuverModifier: modifier,
+        location: coords[i],
+      });
+      accumDist = segM;
+      prevBearing = nextBearing;
+    } else {
+      accumDist += segM;
+      if (steps.length > 0) {
+        steps[steps.length - 1].distanceM += Math.round(segM);
+        steps[steps.length - 1].durationS += Math.round(segM / avgSpeedMs);
+      }
+      prevBearing = nextBearing;
+    }
+  }
+
+  steps.push({
+    instruction: "Arrive at destination",
+    distanceM: 0,
+    durationS: 0,
+    maneuverType: "arrive",
+    maneuverModifier: "straight",
+    location: coords[coords.length - 1],
+  });
+
+  return steps;
 }
 
 function polylineSignature(coords: [number, number][]): string {
@@ -337,6 +476,7 @@ export async function planAndRankRoutes(params: {
   confirmedReports?: ConfirmedReportSignal[];
   hotspots?: HotspotItem[];
   useExternalDirections?: boolean;
+  originHeadingDeg?: number | null;
 }): Promise<EvaluatedRouteOption[]> {
   const {
     origin,
@@ -347,88 +487,98 @@ export async function planAndRankRoutes(params: {
     confirmedReports = [],
     hotspots = [],
     useExternalDirections = true,
+    originHeadingDeg = null,
   } = params;
 
   const cfg = VEHICLE_ROUTING_CONFIG[vehicle];
 
-  const [extRoutes, graphCandidates] = await Promise.all([
-    useExternalDirections
-      ? fetchDirectionsRoutes(origin, destination).catch(() => [])
-      : Promise.resolve([]),
-    generateAllCandidateRouteGeometries(origin, destination),
-  ]);
+  const extRoutes = useExternalDirections
+    ? await fetchDirectionsRoutes(origin, destination, { originHeadingDeg }).catch(() => [])
+    : [];
 
   const rawPool: Array<{
     id: string;
     coordinates: [number, number][];
     distanceKm: number;
     baseDurationMin: number;
+    steps?: RouteStep[];
+    isRealRoad: boolean;
   }> = [];
 
-  for (let i = 0; i < extRoutes.length; i++) {
-    const r = extRoutes[i];
-    rawPool.push({
-      id: `ext_${i}`,
-      coordinates: r.coordinates,
-      distanceKm: r.distance_km,
-      baseDurationMin: r.duration_mins,
-    });
-  }
+  if (extRoutes.length > 0) {
+    // STRICTLY use real road-following Mapbox Directions routes when available.
+    // Never mix synthetic straight-line node-graph chords into the same pool.
+    for (let i = 0; i < extRoutes.length; i++) {
+      const r = extRoutes[i];
+      rawPool.push({
+        id: `ext_${i}`,
+        coordinates: r.coordinates,
+        distanceKm: r.distance_km,
+        baseDurationMin: r.duration_mins,
+        steps: Array.isArray(r.steps) && r.steps.length > 0 ? r.steps : undefined,
+        isRealRoad: true,
+      });
+    }
+  } else {
+    // Fallback ONLY when offline / no Mapbox token / useExternalDirections === false
+    const graphCandidates = await generateAllCandidateRouteGeometries(origin, destination);
 
-  const graphFastest = findGraphRoute({
-    id: "graph_fastest",
-    origin,
-    destination,
-    weightFn: (edge) => (edge.distanceKm / Math.max(15, edge.baseSpeedKmH)) * 60,
-  });
-  if (graphFastest) rawPool.push(graphFastest);
-
-  if (rainfallMmHr > 0 || confirmedReports.some((r) => r.confirmed)) {
-    const graphLowerRisk = findGraphRoute({
-      id: "graph_lower_risk",
+    const graphFastest = findGraphRoute({
+      id: "graph_fastest",
       origin,
       destination,
-      weightFn: (edge) => {
-        const travelMin = (edge.distanceKm / Math.max(15, edge.baseSpeedKmH)) * 60;
-        const { riskPenalty } = scorePolylineRisk(
-          edge.coordinates,
-          grid,
-          rainfallMmHr,
-          vehicle,
-          confirmedReports,
-        );
-        return travelMin + riskPenalty * 3.0;
-      },
+      weightFn: (edge) => (edge.distanceKm / Math.max(15, edge.baseSpeedKmH)) * 60,
     });
-    if (graphLowerRisk) rawPool.push(graphLowerRisk);
+    if (graphFastest) rawPool.push({ ...graphFastest, isRealRoad: false });
 
-    const graphRidge = findGraphRoute({
-      id: "graph_ridge_detour",
-      origin,
-      destination,
-      weightFn: (edge) => {
-        const travelMin = (edge.distanceKm / Math.max(15, edge.baseSpeedKmH)) * 60;
-        const { riskPenalty } = scorePolylineRisk(
-          edge.coordinates,
-          grid,
-          rainfallMmHr,
-          vehicle,
-          confirmedReports,
-        );
-        return travelMin * (edge.isRidge ? 0.65 : 1.35) + riskPenalty * 5.0;
-      },
-    });
-    if (graphRidge) rawPool.push(graphRidge);
-  }
+    if (rainfallMmHr > 0 || confirmedReports.some((r) => r.confirmed)) {
+      const graphLowerRisk = findGraphRoute({
+        id: "graph_lower_risk",
+        origin,
+        destination,
+        weightFn: (edge) => {
+          const travelMin = (edge.distanceKm / Math.max(15, edge.baseSpeedKmH)) * 60;
+          const { riskPenalty } = scorePolylineRisk(
+            edge.coordinates,
+            grid,
+            rainfallMmHr,
+            vehicle,
+            confirmedReports,
+          );
+          return travelMin + riskPenalty * 3.0;
+        },
+      });
+      if (graphLowerRisk) rawPool.push({ ...graphLowerRisk, isRealRoad: false });
 
-  for (const g of graphCandidates) {
-    const distKm = measurePathKm(g.coordinates);
-    rawPool.push({
-      id: g.id,
-      coordinates: g.coordinates,
-      distanceKm: distKm,
-      baseDurationMin: Math.max(3, Math.round(distKm * 2.8)),
-    });
+      const graphRidge = findGraphRoute({
+        id: "graph_ridge_detour",
+        origin,
+        destination,
+        weightFn: (edge) => {
+          const travelMin = (edge.distanceKm / Math.max(15, edge.baseSpeedKmH)) * 60;
+          const { riskPenalty } = scorePolylineRisk(
+            edge.coordinates,
+            grid,
+            rainfallMmHr,
+            vehicle,
+            confirmedReports,
+          );
+          return travelMin * (edge.isRidge ? 0.65 : 1.35) + riskPenalty * 5.0;
+        },
+      });
+      if (graphRidge) rawPool.push({ ...graphRidge, isRealRoad: false });
+    }
+
+    for (const g of graphCandidates) {
+      const distKm = measurePathKm(g.coordinates);
+      rawPool.push({
+        id: g.id,
+        coordinates: g.coordinates,
+        distanceKm: distKm,
+        baseDurationMin: Math.max(3, Math.round(distKm * 2.8)),
+        isRealRoad: false,
+      });
+    }
   }
 
   const seenSigs = new Set<string>();
@@ -440,7 +590,7 @@ export async function planAndRankRoutes(params: {
   });
 
   const scored = dedupedPool.map((cand) => {
-    const { riskLevel, riskPenalty, zonesCrossed, hazards } = scorePolylineRisk(
+    const { riskLevel, riskPenalty, zonesCrossed, floodExposurePct, passable, hazards } = scorePolylineRisk(
       cand.coordinates,
       grid,
       rainfallMmHr,
@@ -453,13 +603,20 @@ export async function planAndRankRoutes(params: {
       1,
       Math.round(cand.baseDurationMin * cfg.durationMultiplier),
     );
+    const steps =
+      cand.steps && cand.steps.length > 0
+        ? cand.steps
+        : buildGeometricStepsFromCoords(cand.coordinates, durationMin);
     return {
       ...cand,
       durationMin,
       riskLevel,
       riskPenalty,
       zonesCrossed,
+      floodExposurePct,
+      passable,
       hazards,
+      steps,
       totalCost: durationMin + riskPenalty,
     };
   });
@@ -477,6 +634,7 @@ export async function planAndRankRoutes(params: {
       ? fastest
       : [...scored].sort(
           (a, b) =>
+            Number(b.passable) - Number(a.passable) ||
             a.riskPenalty - b.riskPenalty ||
             a.zonesCrossed - b.zonesCrossed ||
             a.durationMin - b.durationMin,
@@ -495,7 +653,11 @@ export async function planAndRankRoutes(params: {
       riskLevel: fastest.riskLevel,
       riskPenalty: fastest.riskPenalty,
       zonesCrossed: fastest.zonesCrossed,
+      floodExposurePct: fastest.floodExposurePct,
+      passable: fastest.passable,
       hazards: fastest.hazards,
+      steps: fastest.steps,
+      isRealRoad: fastest.isRealRoad,
       reason:
         fastest.zonesCrossed === 0
           ? fastest.hazards.length > 0
@@ -506,8 +668,7 @@ export async function planAndRankRoutes(params: {
     });
 
     if (useExternalDirections) {
-      const alt = scored.find((s) => s.id !== fastest.id);
-      if (alt) {
+      for (const alt of scored.filter((s) => s.id !== fastest.id)) {
         result.push({
           id: alt.id,
           role: "alternative",
@@ -518,7 +679,11 @@ export async function planAndRankRoutes(params: {
           riskLevel: alt.riskLevel,
           riskPenalty: alt.riskPenalty,
           zonesCrossed: alt.zonesCrossed,
+          floodExposurePct: alt.floodExposurePct,
+          passable: alt.passable,
           hazards: alt.hazards,
+          steps: alt.steps,
+          isRealRoad: alt.isRealRoad,
           reason: `${alt.distanceKm} km · ${alt.hazards.length} flagged spot(s) nearby.`,
           color: "#64d2ff",
         });
@@ -538,7 +703,11 @@ export async function planAndRankRoutes(params: {
       riskLevel: lowerRisk.riskLevel,
       riskPenalty: lowerRisk.riskPenalty,
       zonesCrossed: lowerRisk.zonesCrossed,
+      floodExposurePct: lowerRisk.floodExposurePct,
+      passable: lowerRisk.passable,
       hazards: lowerRisk.hazards,
+      steps: lowerRisk.steps,
+      isRealRoad: lowerRisk.isRealRoad,
       reason: `Avoids ${avoidedZones} predicted waterlogging zone${avoidedZones > 1 ? "s" : ""}, +${extraMin} min.`,
       color: "#22c55e",
     });
@@ -553,7 +722,11 @@ export async function planAndRankRoutes(params: {
       riskLevel: fastest.riskLevel,
       riskPenalty: fastest.riskPenalty,
       zonesCrossed: fastest.zonesCrossed,
+      floodExposurePct: fastest.floodExposurePct,
+      passable: fastest.passable,
       hazards: fastest.hazards,
+      steps: fastest.steps,
+      isRealRoad: fastest.isRealRoad,
       reason:
         fastest.zonesCrossed > 0
           ? `Crosses ${fastest.zonesCrossed} predicted waterlogging zone${fastest.zonesCrossed > 1 ? "s" : ""} (${fastest.riskLevel} risk).`
@@ -561,8 +734,7 @@ export async function planAndRankRoutes(params: {
       color: fastest.riskLevel === "Severe" ? "#ef4444" : fastest.riskLevel === "High" ? "#f97316" : "#64d2ff",
     });
 
-    const alt = scored.find((s) => s.id !== fastest.id && s.id !== lowerRisk.id);
-    if (alt) {
+    for (const alt of scored.filter((s) => s.id !== fastest.id && s.id !== lowerRisk.id)) {
       result.push({
         id: alt.id,
         role: "alternative",
@@ -573,7 +745,11 @@ export async function planAndRankRoutes(params: {
         riskLevel: alt.riskLevel,
         riskPenalty: alt.riskPenalty,
         zonesCrossed: alt.zonesCrossed,
+        floodExposurePct: alt.floodExposurePct,
+        passable: alt.passable,
         hazards: alt.hazards,
+        steps: alt.steps,
+        isRealRoad: alt.isRealRoad,
         reason: `${alt.zonesCrossed} zone(s) flagged (${alt.riskLevel} risk), ${alt.distanceKm} km.`,
         color: "#64d2ff",
       });

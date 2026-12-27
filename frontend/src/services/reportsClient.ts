@@ -100,6 +100,8 @@ export function toConfirmedReportSignals(reports: CommunityReportItem[]): Confir
       lng: r.lng,
       lat: r.lat,
       depthBucket: r.depthBucket,
+      type: r.type,
+      vehicleStuck: r.vehicleStuck,
       confirmed: true,
     }));
 }

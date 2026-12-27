@@ -44,6 +44,9 @@ export interface MapRouteLine {
   coordinates: [number, number][];
   color: string;
   selected?: boolean;
+  durationMin?: number;
+  riskLevel?: string;
+  label?: string;
   hazards?: MapRouteHazard[];
 }
 
@@ -74,6 +77,15 @@ export interface BengaluruMapViewProps {
   panelOpen?: boolean;
   isLocating?: boolean;
   locateNotice?: string | null;
+  isNavigating?: boolean;
+  navFollowUser?: boolean;
+  navHeadingUp?: boolean;
+  userGpsLocation?: [number, number] | null;
+  userGpsHeading?: number | null;
+  userGpsAccuracyM?: number | null;
+  onMapUserDrag?: () => void;
+  onRecenterNav?: () => void;
+  onToggleNavHeading?: () => void;
   onDismissLocateNotice?: () => void;
   onLocateMe?: () => void;
   onBlockSimStats?: (stats: BlockSimulationStats | null) => void;
@@ -83,6 +95,62 @@ export interface BengaluruMapViewProps {
 }
 
 const EMPTY_FC: GeoJsonFeatureCollection = { type: "FeatureCollection", features: [] };
+
+/** Creates a crisp Google Maps-style navigation chevron puck + forward direction cone. */
+function createNavArrowImageData(): ImageData | null {
+  if (typeof document === "undefined") return null;
+  const size = 128;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const cx = size / 2;
+  const cy = size / 2;
+
+  // Soft directional beam cone pointing straight UP (0 deg = north in image space)
+  const coneGrad = ctx.createRadialGradient(cx, cy - 6, 4, cx, cy - 6, 56);
+  coneGrad.addColorStop(0, "rgba(56, 189, 248, 0.58)");
+  coneGrad.addColorStop(0.65, "rgba(10, 132, 255, 0.18)");
+  coneGrad.addColorStop(1, "rgba(10, 132, 255, 0)");
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.arc(cx, cy, 56, -Math.PI / 2 - 0.52, -Math.PI / 2 + 0.52);
+  ctx.closePath();
+  ctx.fillStyle = coneGrad;
+  ctx.fill();
+
+  // Outer shadow ring
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 26);
+  ctx.lineTo(cx + 21, cy + 20);
+  ctx.lineTo(cx, cy + 10);
+  ctx.lineTo(cx - 21, cy + 20);
+  ctx.closePath();
+  ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+  ctx.shadowBlur = 12;
+  ctx.shadowOffsetY = 3;
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
+  ctx.restore();
+
+  // Inner blue/cyan directional chevron arrow
+  const arrowGrad = ctx.createLinearGradient(cx, cy - 20, cx, cy + 16);
+  arrowGrad.addColorStop(0, "#38bdf8");
+  arrowGrad.addColorStop(1, "#0a84ff");
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 19);
+  ctx.lineTo(cx + 14.5, cy + 13);
+  ctx.lineTo(cx, cy + 5.5);
+  ctx.lineTo(cx - 14.5, cy + 13);
+  ctx.closePath();
+  ctx.fillStyle = arrowGrad;
+  ctx.fill();
+
+  return ctx.getImageData(0, 0, size, size);
+}
 
 function densifyLines(fc: GeoJsonFeatureCollection | null | undefined, stepsPerSeg = 6): GeoJsonFeatureCollection {
   if (!fc || !Array.isArray(fc.features)) return EMPTY_FC;
@@ -129,6 +197,15 @@ export function BengaluruMapView({
   activeRainMmHr = 0,
   isLocating = false,
   locateNotice = null,
+  isNavigating = false,
+  navFollowUser = true,
+  navHeadingUp = true,
+  userGpsLocation = null,
+  userGpsHeading = null,
+  userGpsAccuracyM = null,
+  onMapUserDrag,
+  onRecenterNav,
+  onToggleNavHeading,
   onDismissLocateNotice,
   onLocateMe,
   onBlockSimStats,
@@ -158,6 +235,8 @@ export function BengaluruMapView({
   onHarvestStatsRef.current = onHarvestFootprintsChange;
   const activeScreenRef = useRef(activeScreen);
   activeScreenRef.current = activeScreen;
+  const onMapUserDragRef = useRef(onMapUserDrag);
+  onMapUserDragRef.current = onMapUserDrag;
 
   // Sync highlighted 3D buildings inside the active 1 km simulated block
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -493,8 +572,39 @@ export function BengaluruMapView({
             },
             paint: {
               "line-color": ["get", "color"],
-              "line-width": ["case", ["get", "selected"], 6.5, 3.5],
-              "line-opacity": ["case", ["get", "selected"], 0.98, 0.5],
+              "line-width": ["case", ["get", "selected"], 6.5, 5.0],
+              "line-opacity": ["case", ["get", "selected"], 0.98, 0.72],
+            },
+          });
+
+          // Clickable Google Maps-style time-delta bubbles for alternate routes
+          mapInstance.addSource("v2-route-alt-labels-source", { type: "geojson", data: EMPTY_FC });
+          mapInstance.addLayer({
+            id: "v2-route-alt-labels-bg",
+            type: "circle",
+            source: "v2-route-alt-labels-source",
+            paint: {
+              "circle-radius": 1,
+              "circle-opacity": 0,
+            },
+          });
+          mapInstance.addLayer({
+            id: "v2-route-alt-labels-text",
+            type: "symbol",
+            source: "v2-route-alt-labels-source",
+            layout: {
+              "text-field": ["get", "labelText"],
+              "text-size": 12,
+              "text-font": ["Open Sans Bold", "Arial Unicode MS Bold"],
+              "text-allow-overlap": true,
+              "text-ignore-placement": true,
+              "text-offset": [0, 0],
+            },
+            paint: {
+              "text-color": "#e5f6ff",
+              "text-halo-color": "#0b1420",
+              "text-halo-width": 4.5,
+              "text-halo-blur": 0.4,
             },
           });
 
@@ -536,9 +646,67 @@ export function BengaluruMapView({
             },
           });
 
+          // Live GPS navigation puck + accuracy ring + Google Maps directional chevron arrow
+          if (!mapInstance.hasImage("v2-nav-puck-arrow")) {
+            const imgData = createNavArrowImageData();
+            if (imgData) {
+              mapInstance.addImage("v2-nav-puck-arrow", imgData, { pixelRatio: 2 });
+            }
+          }
+          mapInstance.addSource("v2-gps-puck-source", { type: "geojson", data: EMPTY_FC });
+          mapInstance.addLayer({
+            id: "v2-gps-halo",
+            type: "circle",
+            source: "v2-gps-puck-source",
+            paint: {
+              "circle-radius": [
+                "interpolate",
+                ["exponential", 2],
+                ["zoom"],
+                12, ["*", ["coalesce", ["get", "accuracyM"], 18], 0.08],
+                16, ["*", ["coalesce", ["get", "accuracyM"], 18], 1.25],
+                19, ["*", ["coalesce", ["get", "accuracyM"], 18], 10],
+              ],
+              "circle-color": "#38bdf8",
+              "circle-opacity": 0.14,
+              "circle-stroke-width": 1.2,
+              "circle-stroke-color": "#64d2ff",
+              "circle-stroke-opacity": 0.45,
+              "circle-pitch-alignment": "map",
+            },
+          });
+          mapInstance.addLayer({
+            id: "v2-gps-arrow",
+            type: "symbol",
+            source: "v2-gps-puck-source",
+            layout: {
+              "icon-image": "v2-nav-puck-arrow",
+              "icon-size": 0.86,
+              "icon-allow-overlap": true,
+              "icon-ignore-placement": true,
+              "icon-rotation-alignment": "map",
+              "icon-pitch-alignment": "map",
+              "icon-rotate": ["coalesce", ["get", "bearing"], 0],
+            },
+          });
+
           // RWH rooftop footprints + integrated analysis layers
           registerIntegratedAnalysisLayers(mapInstance, labelLayerId);
           setMapboxReady(true);
+        });
+
+        // Only disengage follow mode for genuine user pan/rotate gestures (never programmatic easeTo)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        mapInstance.on("dragstart", (e: any) => {
+          if (e?.originalEvent) {
+            onMapUserDragRef.current?.();
+          }
+        });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        mapInstance.on("rotatestart", (e: any) => {
+          if (e?.originalEvent) {
+            onMapUserDragRef.current?.();
+          }
         });
 
         mapInstance.on("idle", () => {
@@ -553,6 +721,12 @@ export function BengaluruMapView({
           mapInstance.getCanvas().style.cursor = "pointer";
         });
         mapInstance.on("mouseleave", "v2-routes-line", () => {
+          mapInstance.getCanvas().style.cursor = "";
+        });
+        mapInstance.on("mouseenter", "v2-route-alt-labels-text", () => {
+          mapInstance.getCanvas().style.cursor = "pointer";
+        });
+        mapInstance.on("mouseleave", "v2-route-alt-labels-text", () => {
           mapInstance.getCanvas().style.cursor = "";
         });
         mapInstance.on("mouseenter", "v2-route-hazards-dot", () => {
@@ -580,6 +754,17 @@ export function BengaluruMapView({
                   `</div>`,
                 )
                 .addTo(mapInstance);
+              return;
+            }
+          }
+
+          if (e?.point && mapInstance.getLayer("v2-route-alt-labels-text")) {
+            const altLabelHits = mapInstance.queryRenderedFeatures(e.point, {
+              layers: ["v2-route-alt-labels-text"],
+            });
+            const altId = altLabelHits?.[0]?.properties?.id;
+            if (altId && onSelectRouteRef.current) {
+              onSelectRouteRef.current(String(altId));
               return;
             }
           }
@@ -615,28 +800,92 @@ export function BengaluruMapView({
     };
   }, [syncBlockBuildings]);
 
-  // Camera follow selected coordinates cleanly when NOT actively viewing a fitted route
+  // Camera follow selected coordinates cleanly when NOT actively viewing a fitted route or navigating
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapboxReady || !center) return;
+    if (isNavigating) return;
     if (activeScreen === "route" && routes.length > 0) return;
     const targetZoom =
       activeScreen === "harvest"
         ? Math.max(map.getZoom(), HARVEST_QUERY_ZOOM)
         : Math.max(map.getZoom(), 14.3);
     map.easeTo({ center, zoom: targetZoom, duration: 800 });
-  }, [center, activeScreen, routes.length, mapboxReady]);
+  }, [center, activeScreen, routes.length, isNavigating, mapboxReady]);
+
+  // Active navigation live GPS directional puck + precise heading-up camera following
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapboxReady) return;
+    const bearingDeg =
+      typeof userGpsHeading === "number" && Number.isFinite(userGpsHeading)
+        ? userGpsHeading
+        : 0;
+    const accuracyClamped =
+      typeof userGpsAccuracyM === "number" && Number.isFinite(userGpsAccuracyM)
+        ? Math.max(8, Math.min(80, userGpsAccuracyM))
+        : 16;
+
+    const puckFc: GeoJsonFeatureCollection =
+      isNavigating && userGpsLocation
+        ? {
+            type: "FeatureCollection",
+            features: [
+              {
+                type: "Feature",
+                properties: {
+                  bearing: bearingDeg,
+                  accuracyM: accuracyClamped,
+                },
+                geometry: { type: "Point", coordinates: userGpsLocation },
+              },
+            ],
+          }
+        : EMPTY_FC;
+    map.getSource("v2-gps-puck-source")?.setData(puckFc);
+
+    if (isNavigating && navFollowUser && userGpsLocation) {
+      const isDesktop = typeof window !== "undefined" && window.innerWidth >= 768;
+      const leftPad = isDesktop ? 448 : 24;
+      const topPad = isDesktop ? 210 : 120;
+      const bottomPad = isDesktop ? 90 : 210;
+      map.easeTo({
+        center: userGpsLocation,
+        zoom: Math.max(map.getZoom?.() ?? 16.5, 16.8),
+        pitch: is3DView ? 60 : 0,
+        bearing: navHeadingUp ? bearingDeg : 0,
+        padding: { top: topPad, bottom: bottomPad, left: leftPad, right: 48 },
+        duration: 620,
+      });
+    }
+  }, [
+    isNavigating,
+    navFollowUser,
+    navHeadingUp,
+    userGpsLocation,
+    userGpsHeading,
+    userGpsAccuracyM,
+    is3DView,
+    mapboxReady,
+  ]);
 
   // Real Mapbox 2D Top-Down <-> 3D Extruded Terrain + Buildings toggle
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapboxReady) return;
+    if (isNavigating && navFollowUser) {
+      map.easeTo({
+        pitch: is3DView ? 60 : 0,
+        duration: 500,
+      });
+      return;
+    }
     if (is3DView) {
       map.easeTo({ pitch: 52, bearing: -15, duration: 750 });
     } else {
       map.easeTo({ pitch: 0, bearing: 0, duration: 750 });
     }
-  }, [is3DView, mapboxReady]);
+  }, [is3DView, isNavigating, navFollowUser, mapboxReady]);
 
   // Citywide risk overlay
   useEffect(() => {
@@ -661,13 +910,18 @@ export function BengaluruMapView({
     }
   }, [drainsGeoJson, showDrains, mapboxReady]);
 
-  // Routes overlay + visual corridor hazard dots + camera fitBounds to chosen route
+  // Routes overlay + visual corridor hazard dots + clickable alternate time-delta labels
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapboxReady) return;
+    // Render unselected alternate routes first so selected route always renders cleanly on top
+    const orderedRoutes = [
+      ...routes.filter((r) => !r.selected),
+      ...routes.filter((r) => Boolean(r.selected)),
+    ];
     const fc: GeoJsonFeatureCollection = {
       type: "FeatureCollection",
-      features: routes.map((r) => ({
+      features: orderedRoutes.map((r) => ({
         type: "Feature",
         properties: { id: r.id, color: r.color, selected: Boolean(r.selected) },
         geometry: { type: "LineString", coordinates: r.coordinates },
@@ -676,6 +930,50 @@ export function BengaluruMapView({
     map.getSource("v2-routes-source")?.setData(fc);
 
     const activeRoute = routes.find((r) => r.selected) || routes[0] || null;
+    const altLabelsFc: GeoJsonFeatureCollection = {
+      type: "FeatureCollection",
+      features: routes
+        .filter((r) => !r.selected && r.coordinates.length >= 2)
+        .map((r) => {
+          // Pick midpoint farthest from the active route so the badge sits cleanly on the divergent stretch
+          const activePts = activeRoute?.coordinates || [];
+          let bestPt = r.coordinates[Math.floor(r.coordinates.length / 2)];
+          let bestDistSq = -1;
+          const step = Math.max(1, Math.floor(r.coordinates.length / 16));
+          for (let i = 1; i < r.coordinates.length - 1; i += step) {
+            const p = r.coordinates[i];
+            let minDSq = Infinity;
+            for (let j = 0; j < activePts.length; j += Math.max(1, Math.floor(activePts.length / 20))) {
+              const q = activePts[j];
+              const dSq = (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2;
+              if (dSq < minDSq) minDSq = dSq;
+            }
+            if (minDSq > bestDistSq) {
+              bestDistSq = minDSq;
+              bestPt = p;
+            }
+          }
+          const delta =
+            activeRoute?.durationMin != null && r.durationMin != null
+              ? r.durationMin - activeRoute.durationMin
+              : null;
+          const deltaText =
+            delta === null
+              ? r.label || "Alt"
+              : delta === 0
+                ? "Same ETA"
+                : delta > 0
+                  ? `+${delta} min`
+                  : `${delta} min`;
+          const labelText = r.riskLevel ? `${deltaText} · ${r.riskLevel}` : deltaText;
+          return {
+            type: "Feature" as const,
+            properties: { id: r.id, labelText },
+            geometry: { type: "Point" as const, coordinates: bestPt },
+          };
+        }),
+    };
+    map.getSource("v2-route-alt-labels-source")?.setData(altLabelsFc);
     const hazardColor = (lvl: string) =>
       lvl === "Severe" ? "#ef4444" : lvl === "High" ? "#f97316" : lvl === "Moderate" ? "#f59e0b" : "#38bdf8";
 
@@ -694,7 +992,7 @@ export function BengaluruMapView({
     };
     map.getSource("v2-route-hazards-source")?.setData(hazardsFc);
 
-    if (activeScreen === "route" && activeRoute && activeRoute.coordinates.length >= 2) {
+    if (!isNavigating && activeScreen === "route" && activeRoute && activeRoute.coordinates.length >= 2) {
       let minLng = Infinity;
       let minLat = Infinity;
       let maxLng = -Infinity;
@@ -965,6 +1263,12 @@ export function BengaluruMapView({
             isAngled3D={is3DView}
             isPan360={isPan360}
             isLocating={isLocating}
+            isNavigating={isNavigating}
+            navFollowUser={navFollowUser}
+            navHeadingUp={navHeadingUp}
+            navBearing={userGpsHeading ?? 0}
+            onRecenterNav={onRecenterNav}
+            onToggleNavHeading={onToggleNavHeading}
             locateNotice={locateNotice}
             onDismissLocateNotice={onDismissLocateNotice}
             onToggleView={handleToggleView}
