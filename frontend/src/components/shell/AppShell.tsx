@@ -79,6 +79,7 @@ function currentHhMm() {
 
 export function AppShell() {
   const [activeScreen, setActiveScreen] = useState<ScreenId>("home");
+  const [previousScreen, setPreviousScreen] = useState<ScreenId>("home");
   const [panelOpen, setPanelOpen] = useState(true);
   const [selectedCoords, setSelectedCoords] = useState<[number, number] | null>(null);
   const [areaLabel, setAreaLabel] = useState("Bengaluru (MG Road / Central)");
@@ -528,6 +529,9 @@ export function AppShell() {
             type="button"
             title="bits2wave · Home"
             onClick={() => {
+              if (activeScreen !== "home") {
+                setPreviousScreen(activeScreen);
+              }
               setActiveScreen("home");
               setPanelOpen(true);
             }}
@@ -555,6 +559,9 @@ export function AppShell() {
                     if (selected) {
                       setPanelOpen((p) => !p);
                     } else {
+                      if (activeScreen !== tab.id) {
+                        setPreviousScreen(activeScreen);
+                      }
                       setActiveScreen(tab.id);
                       setPanelOpen(true);
                     }
@@ -636,7 +643,10 @@ export function AppShell() {
                 onSearchQueryChange={setSearchQuery}
                 onCheckMyArea={handleCheckMyArea}
                 onSelectPresetArea={handleSelectPresetArea}
-                onOpenRoute={() => setActiveScreen("route")}
+                onOpenRoute={() => {
+                  setPreviousScreen("home");
+                  setActiveScreen("route");
+                }}
               />
             )}
 
@@ -671,7 +681,10 @@ export function AppShell() {
                 }))}
                 topSpots={areaSummary.topSpots}
                 actionLine={areaSummary.actionLine}
-                onPlanRouteFromHere={() => setActiveScreen("route")}
+                onPlanRouteFromHere={() => {
+                  setPreviousScreen("my-area");
+                  setActiveScreen("route");
+                }}
               />
             )}
 
@@ -718,6 +731,15 @@ export function AppShell() {
                 onVehicleChange={setVehicle}
                 onFindRoutes={() => void handleFindRoutes()}
                 onSelectRoute={setSelectedRouteId}
+                onCancelRoute={() => {
+                  setRouteOptions([]);
+                  setSelectedRouteId(null);
+                }}
+                onGoBack={() => {
+                  setRouteOptions([]);
+                  setSelectedRouteId(null);
+                  setActiveScreen(previousScreen !== "route" ? previousScreen : "home");
+                }}
               />
             )}
 

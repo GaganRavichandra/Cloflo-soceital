@@ -1,8 +1,9 @@
-import { AlertTriangle, Bike, Car, Clock, LocateFixed, Siren, Truck } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Bike, Car, Clock, LocateFixed, Siren, Truck, X } from "lucide-react";
 import {
   GlassChip,
   GlassPanel,
   LiquidMetalButton,
+  MetalButtonSecondary,
   PlaceAutocompleteInput,
   RiskBadge,
   type PlaceSuggestion,
@@ -41,6 +42,8 @@ export interface RouteScreenProps {
   onVehicleChange: (v: VehicleKind) => void;
   onFindRoutes: () => void;
   onSelectRoute: (id: string) => void;
+  onCancelRoute?: () => void;
+  onGoBack?: () => void;
 }
 
 const VEHICLES: Array<{ id: VehicleKind; label: string; Icon: typeof Car }> = [
@@ -68,6 +71,8 @@ export function RouteScreen({
   onVehicleChange,
   onFindRoutes,
   onSelectRoute,
+  onCancelRoute,
+  onGoBack,
 }: RouteScreenProps) {
   const activeVehCfg = VEHICLE_ROUTING_CONFIG[vehicle];
   const selectedRoute = routes.find((r) => r.id === selectedRouteId) || routes[0] || null;
@@ -76,14 +81,40 @@ export function RouteScreen({
     <GlassPanel className="flex flex-col gap-3 p-4 sm:p-5">
       <div>
         <div className="flex items-center justify-between gap-2">
-          <h2 className="font-display text-base font-semibold text-[#f5f5f7]">
-            Lower-predicted-risk route
-          </h2>
-          <span className="shrink-0 rounded-full border border-white/15 bg-[#16161d] px-2.5 py-0.5 text-[10px] text-[#d1d5db]">
-            Rain: {activeRainMmHr.toFixed(1)} mm/hr
-          </span>
+          <div className="flex min-w-0 items-center gap-2">
+            {onGoBack && (
+              <button
+                type="button"
+                onClick={onGoBack}
+                title="Back"
+                aria-label="Go back from directions"
+                className="lm-focus-ring flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/15 bg-[#16161d] text-[#d1d5db] transition-colors hover:border-[#64d2ff]/60 hover:bg-white/10 hover:text-[#f5f5f7]"
+              >
+                <ArrowLeft size={16} aria-hidden="true" />
+              </button>
+            )}
+            <h2 className="truncate font-display text-base font-semibold text-[#f5f5f7]">
+              Lower-predicted-risk route
+            </h2>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className="rounded-full border border-white/15 bg-[#16161d] px-2.5 py-0.5 text-[10px] text-[#d1d5db]">
+              Rain: {activeRainMmHr.toFixed(1)} mm/hr
+            </span>
+            {onGoBack && (
+              <button
+                type="button"
+                onClick={onGoBack}
+                title="Close directions"
+                aria-label="Close directions"
+                className="lm-focus-ring flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/15 bg-[#16161d] text-[#d1d5db] transition-colors hover:border-[#64d2ff]/60 hover:bg-white/10 hover:text-[#f5f5f7]"
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
-        <p className="text-[11px] text-[#d1d5db]">
+        <p className="mt-1 text-[11px] text-[#d1d5db]">
           Choose any route card or line on the map to inspect flagged flood-prone stretches.
         </p>
       </div>
@@ -148,14 +179,25 @@ export function RouteScreen({
         <span className="text-[11px] text-[#9ca3af]">{activeVehCfg.assumptionNote}</span>
       </div>
 
-      <LiquidMetalButton
-        label={isRouting ? "Checking..." : "Find routes"}
-        loading={isRouting}
-        width={176}
-        labelColor="#D1D5DB"
-        lowData={lowDataMode}
-        onClick={onFindRoutes}
-      />
+      <div className="flex flex-wrap items-center gap-2">
+        <LiquidMetalButton
+          label={isRouting ? "Checking..." : "Find routes"}
+          loading={isRouting}
+          width={176}
+          labelColor="#D1D5DB"
+          lowData={lowDataMode}
+          onClick={onFindRoutes}
+        />
+        {routes.length > 0 && onCancelRoute && (
+          <MetalButtonSecondary
+            type="button"
+            onClick={onCancelRoute}
+            className="min-h-[46px] px-4 text-xs"
+          >
+            Cancel route
+          </MetalButtonSecondary>
+        )}
+      </div>
 
       {routes.length > 0 && (
         <div className="flex flex-col gap-2 border-t border-white/10 pt-3">
